@@ -1,6 +1,7 @@
 import { Injectable, BadRequestException, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
+import { signJwt } from './jwt.util';
 
 @Injectable()
 export class AuthService {
@@ -23,7 +24,17 @@ export class AuthService {
   }
 
   // Đăng ký tài khoản mới (bắt buộc số điện thoại và mỗi số điện thoại chỉ được 1 tài khoản duy nhất)
-  async register(username: string, displayName: string, password: string, phone?: string) {
+  async register(
+    username: string,
+    displayName: string,
+    password: string,
+    phone?: string,
+    e2eeKeys?: {
+      publicKey?: string;
+      encryptedPrivateKey?: string;
+      keySalt?: string;
+    },
+  ) {
     const cleanUsername = username.trim().toLowerCase();
     const rawPhone = (phone || '').trim().replace(/\s+/g, '');
 
@@ -81,17 +92,30 @@ export class AuthService {
         displayName: displayName.trim() || cleanUsername,
         phone: cleanPhone,
         password: hashedPassword,
+        publicKey: e2eeKeys?.publicKey || null,
+        encryptedPrivateKey: e2eeKeys?.encryptedPrivateKey || null,
+        keySalt: e2eeKeys?.keySalt || null,
       },
+    });
+
+    const token = signJwt({
+      sub: user.id,
+      username: user.username,
+      displayName: user.displayName,
     });
 
     return {
       success: true,
+      token,
       user: {
         id: user.id,
         username: user.username,
         displayName: user.displayName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
+        publicKey: user.publicKey,
+        encryptedPrivateKey: user.encryptedPrivateKey,
+        keySalt: user.keySalt,
       },
     };
   }
@@ -130,6 +154,49 @@ export class AuthService {
       throw new UnauthorizedException('Tên đăng nhập / Số điện thoại hoặc mật khẩu không đúng!');
     }
 
+    const token = signJwt({
+      sub: user.id,
+      username: user.username,
+      displayName: user.displayName,
+    });
+
+    return {
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        phone: user.phone,
+        avatarUrl: user.avatarUrl,
+        publicKey: user.publicKey,
+        encryptedPrivateKey: user.encryptedPrivateKey,
+        keySalt: user.keySalt,
+      },
+    };
+  }
+
+  // Lưu cặp khóa E2EE (Public Key + Encrypted Private Key Backup) cho tài khoản
+  async saveE2eeKeys(
+    username: string,
+    publicKey: string,
+    encryptedPrivateKey: string,
+    keySalt: string,
+  ) {
+    const cleanUsername = username.trim().toLowerCase();
+    if (!publicKey || !encryptedPrivateKey || !keySalt) {
+      throw new BadRequestException('Thiếu dữ liệu khóa mã hóa đầu cuối!');
+    }
+
+    const user = await this.prisma.user.update({
+      where: { username: cleanUsername },
+      data: {
+        publicKey,
+        encryptedPrivateKey,
+        keySalt,
+      },
+    });
+
     return {
       success: true,
       user: {
@@ -138,8 +205,54 @@ export class AuthService {
         displayName: user.displayName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
+        publicKey: user.publicKey,
+        encryptedPrivateKey: user.encryptedPrivateKey,
+        keySalt: user.keySalt,
       },
     };
+  }
+
+  // Lấy Public Key của một người dùng bất kỳ để thiết lập phiên E2EE
+  async getPublicKey(identifier: string) {
+    if (!identifier) return null;
+    const cleanId = identifier.trim();
+    return this.prisma.user.findFirst({
+      where: {
+        OR: [
+          { username: cleanId.toLowerCase() },
+          { id: cleanId },
+          { displayName: cleanId },
+        ],
+      },
+      select: {
+        id: true,
+        username: true,
+        displayName: true,
+        publicKey: true,
+      },
+    });
+  }
+
+  // Lấy danh sách Public Key của nhiều người dùng cùng lúc (dùng cho tạo nhóm / thêm thành viên E2EE)
+  async getPublicKeysBatch(identifiers: string[]) {
+    const clean = (identifiers || []).map((s) => s.trim()).filter(Boolean);
+    if (clean.length === 0) return [];
+    const lower = clean.map((s) => s.toLowerCase());
+    return this.prisma.user.findMany({
+      where: {
+        OR: [
+          { username: { in: lower } },
+          { displayName: { in: clean } },
+          { id: { in: clean } },
+        ],
+      },
+      select: {
+        id: true,
+        username: true,
+        displayName: true,
+        publicKey: true,
+      },
+    });
   }
 
   // Cập nhật Profile (Tên hiển thị, Avatar)
@@ -154,20 +267,36 @@ export class AuthService {
       },
     });
 
+    const token = signJwt({
+      sub: user.id,
+      username: user.username,
+      displayName: user.displayName,
+    });
+
     return {
       success: true,
+      token,
       user: {
         id: user.id,
         username: user.username,
         displayName: user.displayName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
+        publicKey: user.publicKey,
+        encryptedPrivateKey: user.encryptedPrivateKey,
+        keySalt: user.keySalt,
       },
     };
   }
 
-  // Đổi mật khẩu
-  async changePassword(username: string, currentPassword: string, newPassword: string) {
+  // Đổi mật khẩu (đồng thời cập nhật bản sao lưu Private Key đã mã hóa lại bằng mật khẩu mới nếu có)
+  async changePassword(
+    username: string,
+    currentPassword: string,
+    newPassword: string,
+    encryptedPrivateKey?: string,
+    keySalt?: string,
+  ) {
     const cleanUsername = username.trim().toLowerCase();
 
     const user = await this.prisma.user.findUnique({
@@ -194,6 +323,7 @@ export class AuthService {
       where: { username: cleanUsername },
       data: {
         password: hashedPassword,
+        ...(encryptedPrivateKey && keySalt ? { encryptedPrivateKey, keySalt } : {}),
       },
     });
 
@@ -221,6 +351,7 @@ export class AuthService {
         displayName: true,
         phone: true,
         avatarUrl: true,
+        publicKey: true,
         createdAt: true,
       },
     });
@@ -251,6 +382,7 @@ export class AuthService {
         displayName: true,
         phone: true,
         avatarUrl: true,
+        publicKey: true,
       },
       take: 25,
     });
@@ -299,6 +431,7 @@ export class AuthService {
             displayName: true,
             avatarUrl: true,
             phone: true,
+            publicKey: true,
           },
         },
       },
@@ -311,6 +444,7 @@ export class AuthService {
         displayName: true,
         phone: true,
         avatarUrl: true,
+        publicKey: true,
       },
     });
 

@@ -21,9 +21,20 @@ async function bootstrap() {
     prefix: '/uploads/',
   });
 
-  // Cho phép kết nối từ Next.js frontend
+  // Header bảo mật cơ bản chống MIME sniffing & clickjacking
+  app.use((req: any, res: any, next: () => void) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  // Cho phép kết nối từ Next.js frontend (hỗ trợ giới hạn domain qua biến môi trường CORS_ORIGIN)
+  const corsOrigins = process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
+    : true;
   app.enableCors({
-    origin: '*', // Trong production nên cấu hình cụ thể domain frontend, ví dụ: 'http://localhost:3000'
+    origin: corsOrigins,
     credentials: true,
   });
 

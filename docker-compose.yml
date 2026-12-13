@@ -26,6 +26,8 @@ services:
     build:
       context: ./server
       dockerfile: Dockerfile
+      args:
+        DATABASE_URL: "sqlserver://db:1433;database=chat_db;user=sa;password=Chat@123456;trustServerCertificate=true"
     container_name: chat_server
     restart: always
     environment:

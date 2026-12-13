@@ -3,18 +3,20 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 
-# Copy dependency specifications
+# Copy dependency specifications & Prisma auto-sync script
 COPY package*.json ./
 COPY prisma ./prisma/
+COPY scripts ./scripts/
 
 # Install all dependencies (including devDependencies for build)
 RUN npm ci --legacy-peer-deps
 
-# Provide dummy/default DATABASE_URL during build for Prisma Client generation
-ENV DATABASE_URL="sqlserver://localhost:1433;database=chat_db;user=sa;password=Chat@123456;trustServerCertificate=true"
+# Default production provider is PostgreSQL (có thể truyền --build-arg DATABASE_URL=... khi build)
+ARG DATABASE_URL="postgresql://postgres:postgres@localhost:5432/chat_db"
+ENV DATABASE_URL=${DATABASE_URL}
 
-# Generate Prisma Client
-RUN npx prisma generate
+# Generate Prisma Client khớp với DATABASE_URL
+RUN node scripts/prisma-sync.js --force
 
 # Copy source code
 COPY . .

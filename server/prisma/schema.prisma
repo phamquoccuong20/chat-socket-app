@@ -8,36 +8,41 @@ datasource db {
 }
 
 model User {
-  id          String       @id @default(uuid())
-  username    String       @unique
-  phone       String?      @unique
-  displayName String
-  password    String       @default("") // Mật khẩu băm bảo mật bcrypt
-  avatarUrl   String?
-  createdAt   DateTime     @default(now())
-  messages    Message[]
-  memberships RoomMember[]
+  id                  String       @id @default(uuid())
+  username            String       @unique
+  phone               String?      @unique
+  displayName         String
+  password            String       @default("") // Mật khẩu băm bảo mật bcrypt
+  avatarUrl           String?
+  publicKey           String?      // ECDH P-256 Public Key (JWK JSON) cho E2EE
+  encryptedPrivateKey String?      // Bản sao lưu Private Key đã mã hóa bằng PBKDF2 + AES-GCM ở client
+  keySalt             String?      // Salt ngẫu nhiên cho PBKDF2 (Base64)
+  createdAt           DateTime     @default(now())
+  messages            Message[]
+  memberships         RoomMember[]
 
   @@map("users")
 }
 
 model Room {
-  id        String       @id @default(uuid())
-  name      String?
-  isGroup   Boolean      @default(false)
-  creatorId String?
-  createdAt DateTime     @default(now())
-  messages  Message[]
-  members   RoomMember[]
+  id         String       @id @default(uuid())
+  name       String?
+  isGroup    Boolean      @default(false)
+  creatorId  String?
+  keyVersion Int          @default(1) // Phiên bản khóa nhóm E2EE (tăng khi xoay khóa)
+  createdAt  DateTime     @default(now())
+  messages   Message[]
+  members    RoomMember[]
 
   @@map("rooms")
 }
 
 model RoomMember {
-  id       String   @id @default(uuid())
-  userId   String
-  roomId   String
-  joinedAt DateTime @default(now())
+  id                 String   @id @default(uuid())
+  userId             String
+  roomId             String
+  encryptedGroupKeys String?  @default("{}") // Map { version: { w, spk } } đã mã hóa riêng cho từng thành viên
+  joinedAt           DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
   room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)

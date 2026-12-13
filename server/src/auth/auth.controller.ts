@@ -5,6 +5,8 @@ import {
   Put,
   Body,
   Query,
+  Req,
+  UseGuards,
   UseInterceptors,
   UploadedFile,
   BadRequestException,
@@ -15,6 +17,7 @@ import { extname, join } from 'path';
 import * as fs from 'fs';
 import { AuthService } from './auth.service';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
+import { AuthenticatedRequest, JwtAuthGuard } from './jwt-auth.guard';
 
 @Controller('auth')
 export class AuthController {
@@ -25,6 +28,7 @@ export class AuthController {
 
   // API upload file avatar vào thư mục uploads/avatars/
   @Post('upload-avatar')
+  @UseGuards(JwtAuthGuard)
   @UseInterceptors(
     FileInterceptor('avatar', {
       storage: diskStorage({
@@ -75,9 +79,16 @@ export class AuthController {
       displayName: string;
       password: string;
       phone?: string;
+      publicKey?: string;
+      encryptedPrivateKey?: string;
+      keySalt?: string;
     },
   ) {
-    return this.authService.register(body.username, body.displayName, body.password, body.phone);
+    return this.authService.register(body.username, body.displayName, body.password, body.phone, {
+      publicKey: body.publicKey,
+      encryptedPrivateKey: body.encryptedPrivateKey,
+      keySalt: body.keySalt,
+    });
   }
 
   @Post('login')
@@ -85,49 +96,99 @@ export class AuthController {
     return this.authService.login(body.account, body.password);
   }
 
+  // API lưu/đồng bộ cặp khóa E2EE (Public Key + Encrypted Private Key Backup) cho tài khoản đang đăng nhập
+  @Put('e2ee-keys')
+  @UseGuards(JwtAuthGuard)
+  async saveE2eeKeys(
+    @Req() req: AuthenticatedRequest,
+    @Body()
+    body: {
+      publicKey: string;
+      encryptedPrivateKey: string;
+      keySalt: string;
+    },
+  ) {
+    return this.authService.saveE2eeKeys(
+      req.user!.username,
+      body.publicKey,
+      body.encryptedPrivateKey,
+      body.keySalt,
+    );
+  }
+
+  // API lấy Public Key của 1 người dùng để thiết lập mã hóa đầu cuối
+  @Get('public-key')
+  @UseGuards(JwtAuthGuard)
+  async getPublicKey(@Query('user') identifier: string) {
+    return this.authService.getPublicKey(identifier);
+  }
+
+  // API lấy Public Key của nhiều người dùng (dùng cho nhóm chat E2EE)
+  @Post('public-keys')
+  @UseGuards(JwtAuthGuard)
+  async getPublicKeysBatch(@Body() body: { users: string[] }) {
+    return this.authService.getPublicKeysBatch(body.users || []);
+  }
+
   // API tìm kiếm người dùng theo Số điện thoại hoặc Tên
   @Get('search')
+  @UseGuards(JwtAuthGuard)
   async searchUsers(
+    @Req() req: AuthenticatedRequest,
     @Query('q') query: string,
     @Query('current') currentUsername?: string,
   ) {
-    return this.authService.searchUsers(query, currentUsername);
+    return this.authService.searchUsers(query, req.user?.username || currentUsername);
   }
 
   // API xem thông tin chi tiết của một người dùng
   @Get('user-info')
+  @UseGuards(JwtAuthGuard)
   async getUserInfo(@Query('user') identifier: string) {
     return this.authService.getUserInfo(identifier);
   }
 
-  // API lấy danh sách các cuộc trò chuyện gần đây của người dùng từ SQL Server
-  // Dùng để hiển thị danh sách chat 1-1 ở cột bên trái (kể cả khi người kia đang offline)
+  // API lấy danh sách các cuộc trò chuyện gần đây của người dùng từ Database
+  // Chỉ trả về cuộc trò chuyện của chính user đã xác thực bằng JWT
   @Get('conversations')
-  async getConversations(@Query('user') username: string) {
-    return this.authService.getUserConversations(username);
+  @UseGuards(JwtAuthGuard)
+  async getConversations(@Req() req: AuthenticatedRequest) {
+    return this.authService.getUserConversations(req.user!.username);
   }
 
   @Put('profile')
+  @UseGuards(JwtAuthGuard)
   async updateProfile(
+    @Req() req: AuthenticatedRequest,
     @Body()
     body: {
-      username: string;
+      username?: string;
       displayName?: string;
       avatarUrl?: string;
     },
   ) {
-    return this.authService.updateProfile(body.username, body.displayName, body.avatarUrl);
+    return this.authService.updateProfile(req.user!.username, body.displayName, body.avatarUrl);
   }
 
   @Put('change-password')
+  @UseGuards(JwtAuthGuard)
   async changePassword(
+    @Req() req: AuthenticatedRequest,
     @Body()
     body: {
-      username: string;
+      username?: string;
       currentPassword: string;
       newPassword: string;
+      encryptedPrivateKey?: string;
+      keySalt?: string;
     },
   ) {
-    return this.authService.changePassword(body.username, body.currentPassword, body.newPassword);
+    return this.authService.changePassword(
+      req.user!.username,
+      body.currentPassword,
+      body.newPassword,
+      body.encryptedPrivateKey,
+      body.keySalt,
+    );
   }
 }

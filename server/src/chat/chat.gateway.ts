@@ -9,10 +9,11 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { ChatService } from './chat.service';
+import { extractBearerToken, JwtPayload, verifyJwt } from '../auth/jwt.util';
 
 interface SendMessagePayload {
   roomId: string;
-  sender: string;
+  sender?: string;
   content: string;
   recipient?: string;
   fileUrl?: string;
@@ -26,26 +27,48 @@ interface SendMessagePayload {
 
 interface TypingPayload {
   roomId: string;
-  username: string;
+  username?: string;
   isTyping: boolean;
 }
 
 @WebSocketGateway({
   cors: {
-    origin: '*',
+    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()) : '*',
+    credentials: true,
   },
 })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server: Server;
 
-  // Lưu danh sách người dùng online: socketId -> username
+  // Lưu danh sách người dùng online: socketId -> username (displayName hoặc username)
   private activeUsers = new Map<string, string>();
 
   constructor(private chatService: ChatService) {}
 
+  private authenticateSocket(client: Socket, fallbackToken?: string): JwtPayload | null {
+    const authToken =
+      fallbackToken ||
+      (client.handshake.auth?.token as string | undefined) ||
+      extractBearerToken(client.handshake.headers?.authorization as string | undefined);
+
+    const payload = verifyJwt(authToken);
+    if (payload) {
+      client.data.user = payload;
+      return payload;
+    }
+    return (client.data.user as JwtPayload) || null;
+  }
+
+  private getAuthUser(client: Socket): JwtPayload | null {
+    return (client.data.user as JwtPayload) || this.authenticateSocket(client);
+  }
+
   handleConnection(client: Socket) {
-    console.log(`[Socket Connected]: ${client.id}`);
+    const authUser = this.authenticateSocket(client);
+    console.log(
+      `[Socket Connected]: ${client.id} (${authUser ? `auth:${authUser.username}` : 'guest'})`,
+    );
     // Gửi danh sách online hiện tại cho client mới kết nối
     client.emit('onlineUsersList', Array.from(new Set(this.activeUsers.values())));
   }
@@ -66,10 +89,19 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('logoutUser')
   handleLogoutUser(@ConnectedSocket() client: Socket) {
+    const authUser = this.getAuthUser(client);
     const username = this.activeUsers.get(client.id);
     if (username) {
       this.activeUsers.delete(client.id);
       client.leave(`user:${username}`);
+      if (authUser?.username) {
+        client.leave(`user:${authUser.username}`);
+        client.leave(`user:${authUser.username.toLowerCase()}`);
+      }
+      if (authUser?.sub) {
+        client.leave(`user:${authUser.sub}`);
+      }
+      client.data.user = undefined;
       this.broadcastOnlineUsers();
       console.log(`[User Logged Out]: ${username} (${client.id})`);
     }
@@ -79,20 +111,19 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('registerUser')
   async handleRegisterUser(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { username: string; displayName?: string },
+    @MessageBody() data: { username?: string; displayName?: string; token?: string },
   ) {
-    this.activeUsers.set(client.id, data.username);
-    if (data.username) {
-      client.join(`user:${data.username}`);
-      client.join(`user:${data.username.toLowerCase()}`);
-    }
-    if (data.displayName) {
-      client.join(`user:${data.displayName}`);
-      client.join(`user:${data.displayName.toLowerCase()}`);
+    const authUser = this.authenticateSocket(client, data?.token);
+    if (!authUser) {
+      return { status: 'unauthorized', error: 'Token xác thực không hợp lệ hoặc đã hết hạn!' };
     }
 
-    // Lưu / đảm bảo user tồn tại trong database
-    const user = await this.chatService.getOrCreateUser(data.username);
+    // Luôn dùng thông tin người dùng thật từ JWT (không tin dữ liệu giả mạo từ client)
+    const user = await this.chatService.getOrCreateUser(authUser.username);
+    const activeDisplay = user?.displayName || authUser.displayName || authUser.username;
+
+    this.activeUsers.set(client.id, activeDisplay);
+
     if (user) {
       if (user.username) {
         client.join(`user:${user.username}`);
@@ -110,7 +141,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
     // Tự động gia nhập vào tất cả các nhóm mà user này là thành viên để nhận tin nhắn thời gian thực
     try {
-      const userGroups = await this.chatService.getUserGroups(data.username);
+      const userGroups = await this.chatService.getUserGroups(authUser.username);
       for (const g of userGroups) {
         client.join(g.id);
       }
@@ -118,34 +149,45 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.error('Lỗi khi nạp danh sách nhóm của user vào socket:', e);
     }
 
-    console.log(`[User Registered]: ${data.username}`);
-    return { status: 'registered', username: data.username };
+    console.log(`[User Registered]: ${authUser.username}`);
+    return { status: 'registered', username: authUser.username };
   }
 
   @SubscribeMessage('joinRoom')
   async handleJoinRoom(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { roomId: string; username: string },
+    @MessageBody() data: { roomId: string; username?: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { status: 'unauthorized', error: 'Vui lòng đăng nhập để truy cập phòng chat!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      data.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { status: 'forbidden', error: 'Bạn không có quyền truy cập phòng chat này!' };
+    }
+
     client.join(data.roomId);
 
     let targetRoomId = data.roomId;
-    let variants: string[] = [data.roomId];
     if (data.roomId && data.roomId.startsWith('dm_')) {
       const canonical = await this.chatService.canonicalizeDmRoomId(data.roomId);
       targetRoomId = canonical.canonicalRoomId;
-      variants = canonical.variantRoomIds;
       client.join(canonical.canonicalRoomId);
       for (const v of canonical.variantRoomIds) {
         client.join(v);
       }
     }
 
-    this.activeUsers.set(client.id, data.username);
+    const user = await this.chatService.getOrCreateUser(authUser.username);
+    this.activeUsers.set(client.id, user?.displayName || authUser.displayName || authUser.username);
     this.broadcastOnlineUsers();
 
-    // Lưu user & room vào database nếu chưa có
-    await this.chatService.getOrCreateUser(data.username);
     await this.chatService.getOrCreateRoom(targetRoomId);
 
     // Lấy lịch sử tin nhắn từ database và gửi về cho client vừa vào phòng
@@ -163,6 +205,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: SendMessagePayload,
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Phiên đăng nhập không hợp lệ!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { success: false, error: 'Bạn không có quyền gửi tin nhắn vào phòng này!' };
+    }
+
     let targetRoomId = payload.roomId;
     let variants: string[] = [payload.roomId];
     let resolvedUser1: any = null;
@@ -176,10 +232,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       resolvedUser2 = canonical.user2;
     }
 
-    // 1. Lưu tin nhắn vào Database (SQL Server / PostgreSQL)!
+    // Luôn gán người gửi theo tài khoản đã xác thực JWT (chống giả mạo người gửi)
     const savedMessage = await this.chatService.saveMessage(
       targetRoomId,
-      payload.sender,
+      authUser.username,
       payload.content,
       {
         fileUrl: payload.fileUrl,
@@ -194,8 +250,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       },
     );
 
-    const logText = payload.fileUrl ? `[File: ${payload.fileName}] ${payload.content}` : payload.content;
-    console.log(`[Saved to DB] In ${targetRoomId} from ${payload.sender}: ${logText}`);
+    const isE2EE =
+      Boolean(payload.content?.startsWith('E2EE:v1:')) ||
+      Boolean(payload.content?.startsWith('E2EE:g1:'));
+    console.log(
+      `[Saved to DB] In ${targetRoomId} from ${authUser.username} [${isE2EE ? 'E2EE' : 'plain'}${payload.fileUrl ? '+file' : ''}]`,
+    );
 
     // 2. Gửi tin nhắn đến canonical room VÀ tất cả phòng biến thể
     this.server.to(targetRoomId).emit('newMessage', savedMessage);
@@ -208,52 +268,67 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       this.server.to(payload.roomId).emit('newMessage', { ...savedMessage, roomId: payload.roomId });
     }
 
-    // 3. Nếu là tin nhắn riêng 1-1, đồng thời báo cho recipient trong room cá nhân
-    const recipientTargets = new Set<string>();
-    if (payload.recipient) {
-      recipientTargets.add(payload.recipient);
-      recipientTargets.add(payload.recipient.toLowerCase());
-    }
-    if (resolvedUser1) {
-      recipientTargets.add(resolvedUser1.username);
-      recipientTargets.add(resolvedUser1.username.toLowerCase());
-      if (resolvedUser1.displayName) {
-        recipientTargets.add(resolvedUser1.displayName);
-        recipientTargets.add(resolvedUser1.displayName.toLowerCase());
-      }
-    }
-    if (resolvedUser2) {
-      recipientTargets.add(resolvedUser2.username);
-      recipientTargets.add(resolvedUser2.username.toLowerCase());
-      if (resolvedUser2.displayName) {
-        recipientTargets.add(resolvedUser2.displayName);
-        recipientTargets.add(resolvedUser2.displayName.toLowerCase());
-      }
-    }
+    // 3. Nếu là tin nhắn riêng 1-1, đồng thời báo cho recipient trong room cá nhân (gửi đúng 1 lần nhờ mảng rooms của Socket.IO)
+    if (targetRoomId.startsWith('dm_')) {
+      const recipientTargets = new Set<string>();
+      const addTarget = (val?: string | null) => {
+        if (!val) return;
+        const clean = val.trim();
+        if (!clean) return;
+        recipientTargets.add(`user:${clean}`);
+        recipientTargets.add(`user:${clean.toLowerCase()}`);
+      };
 
-    for (const target of recipientTargets) {
-      this.server.to(`user:${target}`).emit('directMessageNotification', {
-        sender: payload.sender,
-        content:
-          payload.content ||
-          (payload.fileType?.startsWith('image/')
-            ? '[Hình ảnh]'
-            : `[Tệp] ${payload.fileName || ''}`),
-        roomId: targetRoomId,
-        fileUrl: payload.fileUrl,
-      });
+      if (payload.recipient) {
+        addTarget(payload.recipient);
+      }
+      if (resolvedUser1 && resolvedUser1.id !== authUser.sub) {
+        addTarget(resolvedUser1.id);
+        addTarget(resolvedUser1.username);
+        addTarget(resolvedUser1.displayName);
+      }
+      if (resolvedUser2 && resolvedUser2.id !== authUser.sub) {
+        addTarget(resolvedUser2.id);
+        addTarget(resolvedUser2.username);
+        addTarget(resolvedUser2.displayName);
+      }
+
+      const targetRoomList = Array.from(recipientTargets);
+      if (targetRoomList.length > 0) {
+        this.server.to(targetRoomList).emit('directMessageNotification', {
+          sender: savedMessage.sender,
+          senderUsername: authUser.username,
+          content:
+            payload.content ||
+            (payload.fileType?.startsWith('image/')
+              ? '[Hình ảnh]'
+              : `[Tệp] ${payload.fileName || ''}`),
+          roomId: targetRoomId,
+          fileUrl: payload.fileUrl,
+        });
+      }
     }
 
     return savedMessage;
   }
 
   @SubscribeMessage('typing')
-  handleTyping(
+  async handleTyping(
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: TypingPayload,
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) return;
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) return;
+
     client.to(payload.roomId).emit('userTyping', {
-      username: payload.username,
+      username: authUser.displayName || authUser.username,
       isTyping: payload.isTyping,
     });
   }
@@ -261,18 +336,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('revokeMessage')
   async handleRevokeMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { messageId: string; roomId: string; username: string },
+    @MessageBody() payload: { messageId: string; roomId: string; username?: string },
   ) {
-    try {
-      const revoked = await this.chatService.revokeMessage(payload.messageId, payload.username);
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
 
-      // Thông báo cho tất cả người dùng trong phòng chat biết tin nhắn đã bị thu hồi
+    try {
+      const revoked = await this.chatService.revokeMessage(payload.messageId, authUser.username);
+
       this.server.to(payload.roomId).emit('messageRevoked', {
         messageId: payload.messageId,
         roomId: payload.roomId,
       });
 
-      console.log(`[Message Revoked] ID ${payload.messageId} by ${payload.username} in ${payload.roomId}`);
+      console.log(`[Message Revoked] ID ${payload.messageId} by ${authUser.username} in ${payload.roomId}`);
       return { success: true, revoked };
     } catch (err: any) {
       console.error(`[Revoke Error]: ${err.message}`);
@@ -285,10 +364,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: { messageId: string; roomId: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { success: false, error: 'Bạn không có quyền thao tác trong phòng này!' };
+    }
+
     try {
       const result = await this.chatService.togglePinMessage(payload.messageId, payload.roomId);
-
-      // Thông báo trạng thái ghim tới toàn bộ thành viên trong phòng chat
       this.server.to(payload.roomId).emit('messagePinned', result);
 
       console.log(`[Message Pin Toggled] ID ${payload.messageId} in ${payload.roomId}: ${result.isPinned}`);
@@ -302,28 +393,46 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('reactMessage')
   async handleReactMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { messageId: string; roomId: string; emoji: string; username: string },
+    @MessageBody() payload: { messageId: string; roomId: string; emoji: string; username?: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { success: false, error: 'Bạn không có quyền thao tác trong phòng này!' };
+    }
+
     try {
+      const reactorName = authUser.displayName || authUser.username;
       const reactions = await this.chatService.reactToMessage(
         payload.messageId,
         payload.emoji,
-        payload.username,
+        reactorName,
       );
 
-      // Thông báo cập nhật cảm xúc tin nhắn tới toàn bộ thành viên trong phòng chat
       this.server.to(payload.roomId).emit('messageReactionUpdated', {
         messageId: payload.messageId,
         roomId: payload.roomId,
         reactions,
       });
 
-      console.log(`[Reaction] ${payload.username} thả ${payload.emoji} vào tin nhắn ${payload.messageId}`);
       return { success: true, reactions };
     } catch (err: any) {
       console.error(`[Reaction Error]: ${err.message}`);
       return { success: false, error: err.message };
     }
+  }
+
+  // Thông báo khi khóa nhóm E2EE được cập nhật / xoay vòng
+  notifyGroupKeysUpdated(roomId: string, keyVersion: number) {
+    this.server.to(roomId).emit('groupKeysUpdated', { roomId, keyVersion });
   }
 
   // Thông báo tới các thành viên khi nhóm mới được tạo
@@ -335,9 +444,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       try {
         this.server.in(`user:${u}`).socketsJoin(group.id);
         this.server.in(`user:${u.toLowerCase()}`).socketsJoin(group.id);
-      } catch (e) {}
+      } catch {}
     }
-    this.server.emit('groupUpdated', group);
   }
 
   // Thông báo tới nhóm khi có thành viên mới được thêm vào
@@ -349,10 +457,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       try {
         this.server.in(`user:${u}`).socketsJoin(roomId);
         this.server.in(`user:${u.toLowerCase()}`).socketsJoin(roomId);
-      } catch (e) {}
+      } catch {}
     }
     this.server.to(roomId).emit('groupUpdated', updatedGroup);
-    this.server.emit('groupUpdated', updatedGroup);
 
     if (systemMessage) {
       this.server.to(roomId).emit('newMessage', systemMessage);
@@ -362,16 +469,28 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('createGroup')
   async handleCreateGroup(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { name: string; creatorUsername: string; memberUsernames: string[] },
+    @MessageBody()
+    payload: {
+      name: string;
+      creatorUsername?: string;
+      memberUsernames: string[];
+      memberKeys?: Record<string, Record<string, { w: string; spk: string }>>;
+    },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
     try {
       const group = await this.chatService.createGroup(
         payload.name,
-        payload.creatorUsername,
+        authUser.username,
         payload.memberUsernames,
+        payload.memberKeys,
       );
       client.join(group.id);
-      this.notifyGroupCreated(group, [payload.creatorUsername, ...payload.memberUsernames]);
+      this.notifyGroupCreated(group, [authUser.username, ...payload.memberUsernames]);
       return { success: true, group };
     } catch (err: any) {
       return { success: false, error: err.message };
@@ -381,19 +500,41 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('addGroupMembers')
   async handleAddGroupMembers(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { roomId: string; memberUsernames: string[]; addedBy: string },
+    @MessageBody()
+    payload: {
+      roomId: string;
+      memberUsernames: string[];
+      addedBy?: string;
+      memberKeys?: Record<string, Record<string, { w: string; spk: string }>>;
+    },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { success: false, error: 'Bạn không phải thành viên của nhóm này!' };
+    }
+
     try {
       const result = await this.chatService.addGroupMembers(
         payload.roomId,
         payload.memberUsernames,
-        payload.addedBy,
+        authUser.username,
+        payload.memberKeys,
       );
       const room = await this.chatService.getOrCreateRoom(payload.roomId);
       const updatedGroup = {
         id: payload.roomId,
         name: room.name,
         isGroup: true,
+        keyVersion: (room as any).keyVersion || 1,
         memberCount: result.members.length,
         members: result.members,
       };
@@ -412,7 +553,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   // Thông báo tới các thành viên khi nhóm bị xóa
   notifyGroupDeleted(roomId: string) {
     this.server.to(roomId).emit('groupDeleted', { roomId });
-    this.server.emit('groupDeleted', { roomId });
   }
 
   // Thông báo tới thành viên khi bị đuổi khỏi nhóm
@@ -432,7 +572,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       try {
         this.server.in(`user:${uName}`).socketsLeave(roomId);
         this.server.in(`user:${uName.toLowerCase()}`).socketsLeave(roomId);
-      } catch (e) {}
+      } catch {}
     }
     this.server.to(roomId).emit('memberKicked', payload);
   }
@@ -440,13 +580,18 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('kickGroupMember')
   async handleKickGroupMember(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { roomId: string; targetUserId: string; requesterUsername: string },
+    @MessageBody() payload: { roomId: string; targetUserId: string; requesterUsername?: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
     try {
       const result = await this.chatService.removeGroupMember(
         payload.roomId,
         payload.targetUserId,
-        payload.requesterUsername,
+        authUser.username,
       );
       const room = await this.chatService.getOrCreateRoom(payload.roomId);
       const updatedGroup = {
@@ -454,6 +599,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         name: room.name,
         avatarUrl: (room as any).avatarUrl || null,
         isGroup: true,
+        keyVersion: (room as any).keyVersion || 1,
         memberCount: result.remainingCount,
         members: result.members,
       };
@@ -472,7 +618,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   // Thông báo khi cuộc trò chuyện 1-1 bị xóa
   notifyConversationDeleted(roomId: string) {
     this.server.to(roomId).emit('conversationDeleted', { roomId });
-    this.server.emit('conversationDeleted', { roomId });
   }
 
   @SubscribeMessage('deleteGroup')
@@ -480,8 +625,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: { roomId: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
     try {
-      const result = await this.chatService.deleteGroup(payload.roomId);
+      const result = await this.chatService.deleteGroup(payload.roomId, authUser.sub);
       this.notifyGroupDeleted(payload.roomId);
       return { success: true, result };
     } catch (err: any) {
@@ -492,10 +642,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('leaveGroup')
   async handleLeaveGroup(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { roomId: string; username: string },
+    @MessageBody() payload: { roomId: string; username?: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
     try {
-      const result = await this.chatService.leaveGroup(payload.roomId, payload.username);
+      const result = await this.chatService.leaveGroup(payload.roomId, authUser.username);
       client.leave(payload.roomId);
 
       if (result.groupDeleted) {
@@ -506,6 +661,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           id: payload.roomId,
           name: room.name,
           isGroup: true,
+          keyVersion: (room as any).keyVersion || 1,
           memberCount: result.remainingCount,
           members: result.members,
         };
@@ -528,13 +684,18 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('transferGroupLeader')
   async handleTransferLeader(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { roomId: string; targetUserId: string; currentUsername: string },
+    @MessageBody() payload: { roomId: string; targetUserId: string; currentUsername?: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
     try {
       const result = await this.chatService.transferGroupLeader(
         payload.roomId,
         payload.targetUserId,
-        payload.currentUsername,
+        authUser.username,
       );
       const room = await this.chatService.getOrCreateRoom(payload.roomId);
       const updatedGroup = {
@@ -542,6 +703,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         name: room.name,
         avatarUrl: (room as any).avatarUrl || null,
         isGroup: true,
+        keyVersion: (room as any).keyVersion || 1,
         memberCount: result.members.length,
         members: result.members,
       };
@@ -560,6 +722,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: { roomId: string },
   ) {
+    const authUser = this.getAuthUser(client);
+    if (!authUser) {
+      return { success: false, error: 'Chưa xác thực người dùng!' };
+    }
+
+    const canAccess = await this.chatService.canUserAccessRoom(
+      payload.roomId,
+      authUser.sub,
+      authUser.username,
+    );
+    if (!canAccess) {
+      return { success: false, error: 'Bạn không có quyền xóa cuộc trò chuyện này!' };
+    }
+
     try {
       const result = await this.chatService.deleteConversation(payload.roomId);
       this.notifyConversationDeleted(payload.roomId);

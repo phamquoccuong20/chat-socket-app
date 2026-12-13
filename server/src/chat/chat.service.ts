@@ -11,13 +11,6 @@ export class ChatService implements OnModuleInit {
 
   async onModuleInit() {
     console.log('[DB] ChatService initialized with Prisma ORM');
-    try {
-      await this.prisma.$executeRawUnsafe(
-        `ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "reactions" TEXT DEFAULT '{}'`,
-      );
-    } catch (err: any) {
-      console.log('[DB] Note: Could not auto-alter reactions column (using in-memory fallback):', err.message);
-    }
   }
 
   // Thả / gỡ biểu cảm cảm xúc (Reactions) cho tin nhắn
@@ -40,15 +33,14 @@ export class ChatService implements OnModuleInit {
 
     this.messageReactions.set(messageId, current);
 
-    // Lưu vào Database nếu bảng có cột reactions
+    // Lưu vào Database (tương thích cả SQL Server lẫn PostgreSQL qua Prisma ORM)
     try {
-      await this.prisma.$executeRawUnsafe(
-        `UPDATE "messages" SET "reactions" = $1 WHERE "id" = $2`,
-        JSON.stringify(current),
-        messageId,
-      );
+      await this.prisma.message.update({
+        where: { id: messageId },
+        data: { reactions: JSON.stringify(current) },
+      });
     } catch {
-      // Bỏ qua nếu cột chưa được hỗ trợ
+      // Bỏ qua nếu tin nhắn không tồn tại hoặc chưa hỗ trợ
     }
 
     return current;
@@ -56,6 +48,143 @@ export class ChatService implements OnModuleInit {
 
   getReactions(messageId: string): Record<string, string[]> {
     return this.messageReactions.get(messageId) || {};
+  }
+
+  // Kiểm tra quyền truy cập phòng chat (chặn đọc trộm DM hoặc nhóm không thuộc về user)
+  async canUserAccessRoom(roomId: string, userId: string, username: string): Promise<boolean> {
+    if (!roomId || !userId) return false;
+
+    // 1. Phòng chat riêng 1-1 (dm_...)
+    if (roomId.startsWith('dm_')) {
+      const { user1, user2 } = await this.canonicalizeDmRoomId(roomId);
+      if (user1 && user2) {
+        return user1.id === userId || user2.id === userId;
+      }
+      // Fallback nếu 1 bên chưa được resolve rõ
+      const cleanUser = (username || '').trim().toLowerCase();
+      const parts = roomId.replace(/^dm_/, '').toLowerCase().split('_');
+      return Boolean(cleanUser && parts.includes(cleanUser));
+    }
+
+    // 2. Nhóm chat riêng tư (group_...)
+    if (roomId.startsWith('group_')) {
+      const membership = await this.prisma.roomMember.findUnique({
+        where: {
+          userId_roomId: {
+            userId,
+            roomId,
+          },
+        },
+      });
+      return Boolean(membership);
+    }
+
+    // 3. Các kênh công khai (general, cong-viec, cong-nghe, giai-tri, ...)
+    return true;
+  }
+
+  // Lấy bản khóa nhóm E2EE đã được mã hóa riêng cho user hiện tại
+  async getGroupKeysForUser(roomId: string, userId: string) {
+    const member = await this.prisma.roomMember.findUnique({
+      where: {
+        userId_roomId: {
+          userId,
+          roomId,
+        },
+      },
+      include: {
+        room: {
+          select: { id: true, keyVersion: true, isGroup: true },
+        },
+      },
+    });
+
+    if (!member || !member.room) {
+      throw new Error('Bạn không có quyền truy cập khóa của nhóm này!');
+    }
+
+    let keys: Record<string, { w: string; spk: string }> = {};
+    try {
+      keys = member.encryptedGroupKeys ? JSON.parse(member.encryptedGroupKeys) : {};
+    } catch {
+      keys = {};
+    }
+
+    return {
+      roomId,
+      keyVersion: member.room.keyVersion || 1,
+      keys,
+    };
+  }
+
+  // Lưu / phân phối / xoay vòng khóa nhóm E2EE cho các thành viên
+  async saveGroupKeys(
+    roomId: string,
+    requesterUserId: string,
+    memberKeys: Record<string, Record<string, { w: string; spk: string }>>,
+    rotateVersion = false,
+  ) {
+    const requesterMember = await this.prisma.roomMember.findUnique({
+      where: {
+        userId_roomId: {
+          userId: requesterUserId,
+          roomId,
+        },
+      },
+      include: {
+        room: true,
+      },
+    });
+
+    if (!requesterMember || !requesterMember.room) {
+      throw new Error('Bạn không phải thành viên của nhóm này!');
+    }
+
+    let activeKeyVersion = requesterMember.room.keyVersion || 1;
+    if (rotateVersion) {
+      activeKeyVersion += 1;
+      await this.prisma.room.update({
+        where: { id: roomId },
+        data: { keyVersion: activeKeyVersion },
+      });
+    }
+
+    const allMembers = await this.prisma.roomMember.findMany({
+      where: { roomId },
+      include: { user: { select: { id: true, username: true, displayName: true } } },
+    });
+
+    let updatedCount = 0;
+    for (const m of allMembers) {
+      const entry =
+        memberKeys[m.user.username] ||
+        memberKeys[m.user.username.toLowerCase()] ||
+        memberKeys[m.userId] ||
+        memberKeys[m.user.displayName];
+
+      if (!entry || typeof entry !== 'object') continue;
+
+      let existing: Record<string, { w: string; spk: string }> = {};
+      try {
+        existing = m.encryptedGroupKeys ? JSON.parse(m.encryptedGroupKeys) : {};
+      } catch {
+        existing = {};
+      }
+
+      const merged = { ...existing, ...entry };
+      await this.prisma.roomMember.update({
+        where: { id: m.id },
+        data: { encryptedGroupKeys: JSON.stringify(merged) },
+      });
+      updatedCount++;
+    }
+
+    return {
+      success: true,
+      roomId,
+      keyVersion: activeKeyVersion,
+      updatedCount,
+    };
   }
 
   // Tạo hoặc lấy User từ database
@@ -320,19 +449,23 @@ export class ChatService implements OnModuleInit {
     const rawMessages = raw.reverse();
 
     return rawMessages.map((m) => {
+      const isEncrypted =
+        Boolean(m.content?.startsWith('E2EE:v1:')) ||
+        Boolean(m.content?.startsWith('E2EE:g1:'));
       const isSystem =
-        Boolean(m.content?.startsWith('🚪')) ||
-        Boolean(m.content?.includes('đã rời khỏi nhóm')) ||
-        Boolean(m.content?.startsWith('🎉')) ||
-        Boolean(m.content?.includes('đã tạo nhóm')) ||
-        Boolean(m.content?.includes('đã thêm')) ||
-        Boolean(m.content?.startsWith('🖼️')) ||
-        Boolean(m.content?.includes('ảnh đại diện')) ||
-        Boolean(m.content?.startsWith('✏️')) ||
-        Boolean(m.content?.includes('đổi tên nhóm')) ||
-        Boolean(m.content?.startsWith('👑')) ||
-        Boolean(m.content?.includes('trưởng nhóm')) ||
-        Boolean(m.content?.includes('đã tham gia'));
+        !isEncrypted &&
+        (Boolean(m.content?.startsWith('🚪')) ||
+          Boolean(m.content?.includes('đã rời khỏi nhóm')) ||
+          Boolean(m.content?.startsWith('🎉')) ||
+          Boolean(m.content?.includes('đã tạo nhóm')) ||
+          Boolean(m.content?.includes('đã thêm')) ||
+          Boolean(m.content?.startsWith('🖼️')) ||
+          Boolean(m.content?.includes('ảnh đại diện')) ||
+          Boolean(m.content?.startsWith('✏️')) ||
+          Boolean(m.content?.includes('đổi tên nhóm')) ||
+          Boolean(m.content?.startsWith('👑')) ||
+          Boolean(m.content?.includes('trưởng nhóm')) ||
+          Boolean(m.content?.includes('đã tham gia')));
 
       return {
         id: m.id,
@@ -493,7 +626,12 @@ export class ChatService implements OnModuleInit {
   /**
    * 1. TẠO NHÓM CHAT MỚI:
    */
-  async createGroup(name: string, creatorUsername: string, memberUsernames: string[]) {
+  async createGroup(
+    name: string,
+    creatorUsername: string,
+    memberUsernames: string[],
+    memberKeys?: Record<string, Record<string, { w: string; spk: string }>>,
+  ) {
     const cleanName = (name || '').trim();
     if (!cleanName) throw new Error('Tên nhóm không được để trống!');
 
@@ -508,6 +646,7 @@ export class ChatService implements OnModuleInit {
         name: cleanName,
         isGroup: true,
         creatorId: creator.id,
+        keyVersion: 1,
         createdAt: vnTime,
       },
     });
@@ -528,13 +667,19 @@ export class ChatService implements OnModuleInit {
       users.push(creator);
     }
 
-    // Thêm từng thành viên vào bảng room_members
+    // Thêm từng thành viên vào bảng room_members (kèm khóa nhóm E2EE đã mã hóa nếu có)
     for (const u of users) {
+      const wrappedKeys =
+        memberKeys?.[u.username] ||
+        memberKeys?.[u.username.toLowerCase()] ||
+        memberKeys?.[u.id] ||
+        memberKeys?.[u.displayName];
       try {
         await this.prisma.roomMember.create({
           data: {
             userId: u.id,
             roomId,
+            encryptedGroupKeys: wrappedKeys ? JSON.stringify(wrappedKeys) : '{}',
             joinedAt: vnTime,
           },
         });
@@ -562,6 +707,7 @@ export class ChatService implements OnModuleInit {
       id: roomId,
       name: cleanName,
       isGroup: true,
+      keyVersion: 1,
       memberCount: users.length,
       members: users.map((u) => ({
         id: u.id,
@@ -569,6 +715,7 @@ export class ChatService implements OnModuleInit {
         displayName: u.displayName,
         avatarUrl: u.avatarUrl,
         phone: u.phone,
+        publicKey: u.publicKey,
       })),
       createdAt: vnTime.toISOString().replace('Z', '+07:00'),
     };
@@ -609,6 +756,7 @@ export class ChatService implements OnModuleInit {
       isGroup: true,
       avatarUrl: null,
       creatorId: g.creatorId || null,
+      keyVersion: g.keyVersion || 1,
       memberCount: g._count?.members || 1,
       createdAt: new Date(g.createdAt).toISOString().replace('Z', '+07:00'),
     }));
@@ -633,14 +781,24 @@ export class ChatService implements OnModuleInit {
     if (!room) return [];
 
     const creatorId = room.creatorId;
+    const activeVersion = String(room.keyVersion || 1);
     const members = room.members.map((m, idx) => {
       const isLeader = creatorId ? m.user.id === creatorId : idx === 0;
+      let hasGroupKey = false;
+      try {
+        const parsed = m.encryptedGroupKeys ? JSON.parse(m.encryptedGroupKeys) : {};
+        hasGroupKey = Boolean(parsed[activeVersion]);
+      } catch {
+        hasGroupKey = false;
+      }
       return {
         id: m.user.id,
         username: m.user.username,
         displayName: m.user.displayName,
         avatarUrl: m.user.avatarUrl,
         phone: m.user.phone,
+        publicKey: m.user.publicKey,
+        hasGroupKey,
         isLeader,
         joinedAt: new Date(m.joinedAt).toISOString().replace('Z', '+07:00'),
       };
@@ -717,7 +875,12 @@ export class ChatService implements OnModuleInit {
   /**
    * 4. THÊM THÀNH VIÊN MỚI VÀO NHÓM:
    */
-  async addGroupMembers(roomId: string, memberUsernames: string[], addedByUsername: string) {
+  async addGroupMembers(
+    roomId: string,
+    memberUsernames: string[],
+    addedByUsername: string,
+    memberKeys?: Record<string, Record<string, { w: string; spk: string }>>,
+  ) {
     if (!memberUsernames || memberUsernames.length === 0) return { success: true, addedCount: 0 };
 
     const room = await this.prisma.room.findUnique({ where: { id: roomId } });
@@ -749,10 +912,16 @@ export class ChatService implements OnModuleInit {
       });
 
       if (!existing) {
+        const wrappedKeys =
+          memberKeys?.[u.username] ||
+          memberKeys?.[u.username.toLowerCase()] ||
+          memberKeys?.[u.id] ||
+          memberKeys?.[u.displayName];
         await this.prisma.roomMember.create({
           data: {
             userId: u.id,
             roomId,
+            encryptedGroupKeys: wrappedKeys ? JSON.stringify(wrappedKeys) : '{}',
             joinedAt: vnTime,
           },
         });
@@ -801,9 +970,18 @@ export class ChatService implements OnModuleInit {
   }
 
   /**
-   * 5. XÓA NHÓM CHAT:
+   * 5. XÓA NHÓM CHAT (chỉ trưởng nhóm được xóa nếu requesterUserId được truyền vào):
    */
-  async deleteGroup(roomId: string) {
+  async deleteGroup(roomId: string, requesterUserId?: string) {
+    if (requesterUserId) {
+      const room = await this.prisma.room.findUnique({
+        where: { id: roomId },
+        select: { creatorId: true, isGroup: true },
+      });
+      if (room && room.isGroup && room.creatorId && room.creatorId !== requesterUserId) {
+        throw new Error('Chỉ trưởng nhóm mới có quyền xóa nhóm chat!');
+      }
+    }
     try {
       const files = await this.prisma.message.findMany({
         where: { roomId, fileUrl: { not: null } },

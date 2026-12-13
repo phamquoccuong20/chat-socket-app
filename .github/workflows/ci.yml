@@ -30,8 +30,8 @@ jobs:
       - name: Generate Prisma Client
         working-directory: server
         env:
-          DATABASE_URL: "sqlserver://localhost:1433;database=chat_db;user=sa;password=Chat@123456;trustServerCertificate=true"
-        run: npx prisma generate
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/chat_db"
+        run: npm run prisma:sync
 
       - name: Typecheck Server
         working-directory: server

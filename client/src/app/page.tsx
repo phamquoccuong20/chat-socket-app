@@ -3,6 +3,25 @@
 import { useEffect, useState, useRef, useMemo } from "react";
 import { io, Socket } from "socket.io-client";
 import {
+  isE2eeSupported,
+  isDmEncrypted,
+  isGroupEncrypted,
+  isEncryptedPayload,
+  generateUserKeyPair,
+  encryptPrivateKeyWithPassword,
+  decryptPrivateKeyWithPassword,
+  encryptDmText,
+  decryptDmText,
+  generateGroupKeyRawB64,
+  wrapGroupKeyForMember,
+  unwrapGroupKey,
+  encryptGroupText,
+  decryptGroupText,
+  computeKeyFingerprint,
+  clearE2eeMemoryCache,
+  WrappedGroupKeyEntry,
+} from "../lib/e2ee";
+import {
   Send,
   MessageSquare,
   User,
@@ -77,6 +96,7 @@ interface Message {
   isSystem?: boolean;
   isRevoked?: boolean;
   isPinned?: boolean;
+  isEncrypted?: boolean;
   reactions?: Record<string, string[]>;
 }
 
@@ -262,11 +282,475 @@ export default function ChatApp() {
   const [activeReactionMessageId, setActiveReactionMessageId] = useState<string | null>(null);
   const [expandedReactionMsgs, setExpandedReactionMsgs] = useState<Record<string, boolean>>({});
 
-  // Tải danh sách nhóm chat của user từ SQL Server
+  // ===== JWT Authentication & End-to-End Encryption (E2EE) State =====
+  const authTokenRef = useRef<string>("");
+  const e2eeKeysRef = useRef<{ publicKeyJwk: string; privateKeyJwk: string } | null>(null);
+  const peerPublicKeysRef = useRef<Map<string, string>>(new Map());
+  const groupKeysRef = useRef<
+    Map<string, { keyVersion: number; keysByVersion: Record<string, string> }>
+  >(new Map());
+  const [roomE2eeStatus, setRoomE2eeStatus] = useState<
+    "active" | "waiting_peer" | "public" | "unsupported"
+  >("public");
+  const [e2eeFingerprint, setE2eeFingerprint] = useState<string>("");
+
+  // Wrapper fetch tự động gắn JWT Bearer Token cho tất cả API cần bảo mật
+  const authFetch = async (url: string, options: RequestInit = {}) => {
+    const headers = new Headers(options.headers || {});
+    const token =
+      authTokenRef.current ||
+      (typeof window !== "undefined" ? localStorage.getItem("chat_token") || "" : "");
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    return fetch(url, { ...options, headers });
+  };
+
+  // Lưu cache Public Key của đối tác theo nhiều định danh (username, displayName, roomId)
+  const cachePeerPublicKey = (
+    publicKey: string | null | undefined,
+    identifiers: (string | null | undefined)[]
+  ) => {
+    if (!publicKey) return;
+    for (const id of identifiers) {
+      if (id && id.trim()) {
+        peerPublicKeysRef.current.set(id.trim().toLowerCase(), publicKey);
+      }
+    }
+  };
+
+  // Lấy Public Key của một người dùng từ cache hoặc server
+  const fetchPeerPublicKey = async (
+    identifier: string,
+    dmRoomId?: string
+  ): Promise<string | null> => {
+    if (!identifier) return null;
+    const clean = identifier.trim().toLowerCase();
+
+    const cached =
+      peerPublicKeysRef.current.get(clean) ||
+      (dmRoomId ? peerPublicKeysRef.current.get(dmRoomId.toLowerCase()) : undefined);
+    if (cached) return cached;
+
+    try {
+      const res = await authFetch(
+        `${BACKEND_URL}/auth/public-key?user=${encodeURIComponent(identifier)}`
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.publicKey) {
+        cachePeerPublicKey(data.publicKey, [
+          identifier,
+          data.username,
+          data.displayName,
+          data.id,
+          dmRoomId,
+        ]);
+        return data.publicKey;
+      }
+    } catch {
+      // Bỏ qua lỗi mạng tạm thời
+    }
+    return null;
+  };
+
+  // Tìm Public Key của đối phương trong 1 phòng DM (dm_userA_userB)
+  const resolvePeerPublicKeyForDmRoom = async (
+    dmRoomId: string,
+    fallbackPeerName?: string
+  ): Promise<string | null> => {
+    if (!dmRoomId || !dmRoomId.startsWith("dm_")) return null;
+
+    const cachedRoom = peerPublicKeysRef.current.get(dmRoomId.toLowerCase());
+    if (cachedRoom) return cachedRoom;
+
+    if (fallbackPeerName) {
+      const cachedFallback = peerPublicKeysRef.current.get(fallbackPeerName.trim().toLowerCase());
+      if (cachedFallback) {
+        cachePeerPublicKey(cachedFallback, [dmRoomId]);
+        return cachedFallback;
+      }
+    }
+
+    // Tách tên đối phương từ roomId dạng dm_a_b
+    const myU = (userProfileRef.current?.username || "").trim().toLowerCase();
+    const myD = (userProfileRef.current?.displayName || usernameRef.current || "").trim().toLowerCase();
+    const parts = dmRoomId.replace(/^dm_/, "").split("_");
+    let candidate = fallbackPeerName || "";
+
+    if (!candidate && parts.length >= 2) {
+      for (let i = 1; i < parts.length; i++) {
+        const p1 = parts.slice(0, i).join("_").toLowerCase();
+        const p2 = parts.slice(i).join("_").toLowerCase();
+        if (p1 === myU || p1 === myD) {
+          candidate = parts.slice(i).join("_");
+          break;
+        }
+        if (p2 === myU || p2 === myD) {
+          candidate = parts.slice(0, i).join("_");
+          break;
+        }
+      }
+    }
+
+    if (candidate) {
+      const key = await fetchPeerPublicKey(candidate, dmRoomId);
+      if (key) return key;
+    }
+
+    if (fallbackPeerName && fallbackPeerName !== candidate) {
+      return fetchPeerPublicKey(fallbackPeerName, dmRoomId);
+    }
+    return null;
+  };
+
+  // Nạp và giải mã khóa AES của Nhóm chat (tự khởi tạo nếu nhóm cũ chưa có khóa E2EE)
+  const ensureGroupKeysLoaded = async (
+    roomId: string,
+    forceReload = false
+  ): Promise<{ keyVersion: number; keysByVersion: Record<string, string> } | null> => {
+    if (!roomId || !roomId.startsWith("group_") || !isE2eeSupported() || !e2eeKeysRef.current) {
+      return null;
+    }
+
+    if (!forceReload) {
+      const cached = groupKeysRef.current.get(roomId);
+      if (cached && Object.keys(cached.keysByVersion).length > 0) {
+        return cached;
+      }
+    }
+
+    try {
+      const res = await authFetch(
+        `${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/my-key`
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      const serverVersion = Number(data?.keyVersion || 1);
+      const wrappedMap: Record<string, WrappedGroupKeyEntry> = data?.keys || {};
+
+      const keysByVersion: Record<string, string> = {};
+      for (const [ver, entry] of Object.entries(wrappedMap)) {
+        if (entry?.w && entry?.spk) {
+          try {
+            keysByVersion[ver] = await unwrapGroupKey(
+              entry,
+              e2eeKeysRef.current.privateKeyJwk,
+              e2eeKeysRef.current.publicKeyJwk
+            );
+          } catch {
+            // Bỏ qua version không giải mã được
+          }
+        }
+      }
+
+      // Nếu nhóm cũ chưa từng có khóa E2EE nào -> tự động khởi tạo khóa v1 và bọc cho toàn bộ thành viên có Public Key
+      if (Object.keys(keysByVersion).length === 0) {
+        const memRes = await authFetch(
+          `${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/members`
+        );
+        if (memRes.ok) {
+          const members = await memRes.json();
+          const anyHasKey = Array.isArray(members) && members.some((m: any) => m.hasGroupKey);
+          if (Array.isArray(members) && members.length > 0 && !anyHasKey) {
+            const freshRawKey = generateGroupKeyRawB64();
+            const memberKeys: Record<string, Record<string, WrappedGroupKeyEntry>> = {};
+            const verStr = String(serverVersion);
+
+            for (const m of members) {
+              if (m.publicKey && m.username) {
+                const wrapped = await wrapGroupKeyForMember(
+                  freshRawKey,
+                  e2eeKeysRef.current.privateKeyJwk,
+                  e2eeKeysRef.current.publicKeyJwk,
+                  m.publicKey
+                );
+                memberKeys[m.username] = { [verStr]: wrapped };
+              }
+            }
+
+            if (Object.keys(memberKeys).length > 0) {
+              await authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/keys`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ memberKeys, rotateVersion: false }),
+              });
+              keysByVersion[verStr] = freshRawKey;
+            }
+          }
+        }
+      } else {
+        // Nếu đã có khóa nhóm: kiểm tra xem có thành viên mới đăng nhập (đã có publicKey nhưng chưa có khóa nhóm) để tự động đồng bộ khóa cho họ
+        const activeKey = keysByVersion[String(serverVersion)];
+        if (activeKey) {
+          authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/members`)
+            .then((r) => (r.ok ? r.json() : []))
+            .then(async (members: any[]) => {
+              if (!Array.isArray(members) || !e2eeKeysRef.current) return;
+              const missing = members.filter((m) => m.publicKey && !m.hasGroupKey && m.username);
+              if (missing.length === 0) return;
+
+              const memberKeys: Record<string, Record<string, WrappedGroupKeyEntry>> = {};
+              for (const m of missing) {
+                const wrappedAll: Record<string, WrappedGroupKeyEntry> = {};
+                for (const [ver, rawK] of Object.entries(keysByVersion)) {
+                  wrappedAll[ver] = await wrapGroupKeyForMember(
+                    rawK,
+                    e2eeKeysRef.current.privateKeyJwk,
+                    e2eeKeysRef.current.publicKeyJwk,
+                    m.publicKey
+                  );
+                }
+                memberKeys[m.username] = wrappedAll;
+              }
+              await authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/keys`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ memberKeys, rotateVersion: false }),
+              });
+            })
+            .catch(() => {});
+        }
+      }
+
+      const result = { keyVersion: serverVersion, keysByVersion };
+      groupKeysRef.current.set(roomId, result);
+      return result;
+    } catch {
+      return null;
+    }
+  };
+
+  // Xoay vòng khóa nhóm E2EE ngay sau khi xóa (kick) thành viên để người bị đuổi không đọc được tin nhắn mới
+  const rotateGroupKeyForMembers = async (roomId: string, remainingMembers: any[]) => {
+    if (!roomId || !isE2eeSupported() || !e2eeKeysRef.current || !Array.isArray(remainingMembers)) {
+      return;
+    }
+    try {
+      const current = groupKeysRef.current.get(roomId);
+      const nextVersion = (current?.keyVersion || 1) + 1;
+      const newRawKey = generateGroupKeyRawB64();
+      const memberKeys: Record<string, Record<string, WrappedGroupKeyEntry>> = {};
+
+      for (const m of remainingMembers) {
+        if (m.publicKey && m.username) {
+          const wrapped = await wrapGroupKeyForMember(
+            newRawKey,
+            e2eeKeysRef.current.privateKeyJwk,
+            e2eeKeysRef.current.publicKeyJwk,
+            m.publicKey
+          );
+          memberKeys[m.username] = { [String(nextVersion)]: wrapped };
+        }
+      }
+
+      if (Object.keys(memberKeys).length > 0) {
+        const res = await authFetch(
+          `${BACKEND_URL}/chat/groups/${encodeURIComponent(roomId)}/keys`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ memberKeys, rotateVersion: true }),
+          }
+        );
+        if (res.ok) {
+          const updatedKeysByVersion = {
+            ...(current?.keysByVersion || {}),
+            [String(nextVersion)]: newRawKey,
+          };
+          groupKeysRef.current.set(roomId, {
+            keyVersion: nextVersion,
+            keysByVersion: updatedKeysByVersion,
+          });
+        }
+      }
+    } catch {
+      // Bỏ qua nếu không xoay được khóa
+    }
+  };
+
+  // Giải mã một tin nhắn (hỗ trợ cả DM và Group, tương thích ngược với tin nhắn cũ chưa mã hóa)
+  const decryptMessageObject = async (
+    msg: Message,
+    roomIdOverride?: string
+  ): Promise<Message> => {
+    if (!msg || msg.isRevoked || msg.isSystem) return msg;
+
+    const targetRoom = roomIdOverride || msg.roomId || currentRoomRef.current;
+    const contentEncrypted = isEncryptedPayload(msg.content);
+    const replyEncrypted = isEncryptedPayload(msg.replyToContent);
+
+    if (!contentEncrypted && !replyEncrypted) {
+      return msg;
+    }
+
+    if (!isE2eeSupported() || !e2eeKeysRef.current) {
+      return {
+        ...msg,
+        isEncrypted: true,
+        content: contentEncrypted
+          ? "🔒 [Trình duyệt không hỗ trợ hoặc chưa mở khóa E2EE]"
+          : msg.content,
+        replyToContent: replyEncrypted ? "🔒 [Tin nhắn mã hóa]" : msg.replyToContent,
+      };
+    }
+
+    let decryptedContent = msg.content;
+    let decryptedReply = msg.replyToContent;
+
+    // 1. Giải mã Chat 1-1 (DM)
+    if (isDmEncrypted(msg.content) || isDmEncrypted(msg.replyToContent)) {
+      const fallbackPeer =
+        msg.sender && msg.sender !== usernameRef.current
+          ? msg.sender
+          : dmTargetUserRef.current || undefined;
+      const peerPub = await resolvePeerPublicKeyForDmRoom(targetRoom, fallbackPeer);
+
+      if (peerPub) {
+        if (isDmEncrypted(msg.content)) {
+          decryptedContent = await decryptDmText(
+            msg.content,
+            e2eeKeysRef.current.privateKeyJwk,
+            e2eeKeysRef.current.publicKeyJwk,
+            peerPub
+          );
+        }
+        if (msg.replyToContent && isDmEncrypted(msg.replyToContent)) {
+          decryptedReply = await decryptDmText(
+            msg.replyToContent,
+            e2eeKeysRef.current.privateKeyJwk,
+            e2eeKeysRef.current.publicKeyJwk,
+            peerPub
+          );
+        }
+      } else {
+        if (isDmEncrypted(msg.content)) {
+          decryptedContent = "🔒 [Đang chờ khóa công khai của đối phương để giải mã]";
+        }
+        if (replyEncrypted) {
+          decryptedReply = "🔒 [Tin nhắn mã hóa]";
+        }
+      }
+    }
+
+    // 2. Giải mã Chat nhóm (Group)
+    if (isGroupEncrypted(msg.content) || isGroupEncrypted(msg.replyToContent)) {
+      let groupState = await ensureGroupKeysLoaded(targetRoom);
+      const neededVer = isGroupEncrypted(msg.content)
+        ? msg.content.slice("E2EE:g1:".length).split(":")[0]
+        : null;
+
+      if (neededVer && (!groupState || !groupState.keysByVersion[neededVer])) {
+        groupState = await ensureGroupKeysLoaded(targetRoom, true);
+      }
+
+      if (groupState && Object.keys(groupState.keysByVersion).length > 0) {
+        if (isGroupEncrypted(msg.content)) {
+          decryptedContent = await decryptGroupText(msg.content, groupState.keysByVersion);
+        }
+        if (msg.replyToContent && isGroupEncrypted(msg.replyToContent)) {
+          decryptedReply = await decryptGroupText(msg.replyToContent, groupState.keysByVersion);
+        }
+      } else {
+        if (isGroupEncrypted(msg.content)) {
+          decryptedContent = "🔒 [Tin nhắn nhóm được mã hóa đầu cuối]";
+        }
+        if (replyEncrypted) {
+          decryptedReply = "🔒 [Tin nhắn nhóm mã hóa]";
+        }
+      }
+    }
+
+    return {
+      ...msg,
+      content: decryptedContent,
+      replyToContent: decryptedReply,
+      isEncrypted: contentEncrypted,
+    };
+  };
+
+  // Mã hóa văn bản trước khi gửi đi (tự động nhận diện DM / Group / Kênh công khai)
+  const encryptOutgoingText = async (
+    plaintext: string,
+    roomId: string
+  ): Promise<string> => {
+    if (!plaintext || !isE2eeSupported() || !e2eeKeysRef.current) {
+      return plaintext;
+    }
+
+    if (roomId.startsWith("dm_")) {
+      const peerPub = await resolvePeerPublicKeyForDmRoom(
+        roomId,
+        dmTargetUserRef.current || undefined
+      );
+      if (!peerPub) return plaintext;
+      return encryptDmText(
+        plaintext,
+        e2eeKeysRef.current.privateKeyJwk,
+        e2eeKeysRef.current.publicKeyJwk,
+        peerPub
+      );
+    }
+
+    if (roomId.startsWith("group_")) {
+      const groupState = await ensureGroupKeysLoaded(roomId);
+      const activeKey = groupState?.keysByVersion[String(groupState.keyVersion)];
+      if (!activeKey) return plaintext;
+      return encryptGroupText(plaintext, activeKey, groupState!.keyVersion);
+    }
+
+    // Kênh công khai không cần E2EE
+    return plaintext;
+  };
+
+  // Cập nhật trạng thái hiển thị badge E2EE cho phòng đang mở
+  const refreshRoomE2eeStatus = async (roomId: string, dmTarget?: string | null) => {
+    if (!isE2eeSupported()) {
+      setRoomE2eeStatus("unsupported");
+      setE2eeFingerprint("");
+      return;
+    }
+    if (!roomId.startsWith("dm_") && !roomId.startsWith("group_")) {
+      setRoomE2eeStatus("public");
+      setE2eeFingerprint("");
+      return;
+    }
+    if (!e2eeKeysRef.current) {
+      setRoomE2eeStatus("waiting_peer");
+      setE2eeFingerprint("");
+      return;
+    }
+
+    if (roomId.startsWith("dm_")) {
+      const peerPub = await resolvePeerPublicKeyForDmRoom(roomId, dmTarget || undefined);
+      if (peerPub) {
+        setRoomE2eeStatus("active");
+        const fp = await computeKeyFingerprint(peerPub);
+        setE2eeFingerprint(fp);
+      } else {
+        setRoomE2eeStatus("waiting_peer");
+        setE2eeFingerprint("");
+      }
+      return;
+    }
+
+    if (roomId.startsWith("group_")) {
+      const groupState = await ensureGroupKeysLoaded(roomId);
+      if (groupState && groupState.keysByVersion[String(groupState.keyVersion)]) {
+        setRoomE2eeStatus("active");
+        setE2eeFingerprint(`Group Key v${groupState.keyVersion}`);
+      } else {
+        setRoomE2eeStatus("waiting_peer");
+        setE2eeFingerprint("");
+      }
+    }
+  };
+
+  // Tải danh sách nhóm chat của user từ Database
   const loadUserGroups = async (targetUser: string) => {
     if (!targetUser) return;
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/groups?user=${encodeURIComponent(targetUser)}`);
+      const res = await authFetch(`${BACKEND_URL}/chat/groups?user=${encodeURIComponent(targetUser)}`);
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -281,12 +765,15 @@ export default function ChatApp() {
   const loadAvailableUsers = async (query = "") => {
     try {
       const current = userProfile?.username || username;
-      const res = await fetch(
+      const res = await authFetch(
         `${BACKEND_URL}/auth/search?q=${encodeURIComponent(query)}&current=${encodeURIComponent(current)}`
       );
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data)) {
+        for (const u of data) {
+          cachePeerPublicKey(u.publicKey, [u.username, u.displayName, u.id]);
+        }
         setAvailableUsers(data);
       }
     } catch {
@@ -294,18 +781,48 @@ export default function ChatApp() {
     }
   };
 
-  // HÀM GỌI API: Tự động tải danh sách bạn chat & tin nhắn gần nhất từ Database
-  // Được kích hoạt: (1) Ngay khi người dùng đăng nhập thành công, và (2) Khi có tin nhắn mới gửi đến
+  // HÀM GỌI API: Tự động tải danh sách bạn chat & tin nhắn gần nhất từ Database (kèm giải mã preview E2EE)
   const loadUserConversations = async (targetUser: string) => {
     if (!targetUser) return;
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `${BACKEND_URL}/auth/conversations?user=${encodeURIComponent(targetUser)}`
       );
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data)) {
-        setConversations(data); // Cập nhật state để hiển thị ở mục CHAT RIÊNG 1-1 bên cột trái
+        const decryptedList = await Promise.all(
+          data.map(async (conv: any) => {
+            if (conv?.contactUser?.publicKey) {
+              cachePeerPublicKey(conv.contactUser.publicKey, [
+                conv.contactUser.username,
+                conv.contactUser.displayName,
+                conv.contactUser.id,
+                conv.contactName,
+                conv.roomId,
+              ]);
+            }
+            if (
+              conv?.lastMessage &&
+              isDmEncrypted(conv.lastMessage) &&
+              e2eeKeysRef.current &&
+              conv?.contactUser?.publicKey
+            ) {
+              const plainPreview = await decryptDmText(
+                conv.lastMessage,
+                e2eeKeysRef.current.privateKeyJwk,
+                e2eeKeysRef.current.publicKeyJwk,
+                conv.contactUser.publicKey
+              );
+              return { ...conv, lastMessage: plainPreview };
+            }
+            if (conv?.lastMessage && isDmEncrypted(conv.lastMessage)) {
+              return { ...conv, lastMessage: "🔒 Tin nhắn được mã hóa đầu cuối" };
+            }
+            return conv;
+          })
+        );
+        setConversations(decryptedList);
       }
     } catch {
       // Bỏ qua nếu server đang khởi động lại
@@ -317,7 +834,7 @@ export default function ChatApp() {
     if (!roomId) return;
     setIsLoadingMedia(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/rooms/${encodeURIComponent(roomId)}/media`);
+      const res = await authFetch(`${BACKEND_URL}/chat/rooms/${encodeURIComponent(roomId)}/media`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -356,9 +873,10 @@ export default function ChatApp() {
   mutedRoomsRef.current = mutedRooms;
   const [muteToast, setMuteToast] = useState<{ show: boolean; message: string; isMuted: boolean } | null>(null);
 
-  // Load danh sách phòng tắt thông báo từ localStorage theo tài khoản
+  // Load danh sách phòng tắt thông báo & số tin nhắn DM chưa đọc từ localStorage theo tài khoản
   useEffect(() => {
     if (!username) return;
+    const keySuffix = (userProfile?.username || username).toLowerCase();
     try {
       const saved = localStorage.getItem(`antigravity_muted_rooms_${username.toLowerCase()}`);
       if (saved) {
@@ -367,8 +885,24 @@ export default function ChatApp() {
           setMutedRooms(parsed);
         }
       }
+      const savedUnread = localStorage.getItem(`antigravity_unread_dms_${keySuffix}`);
+      if (savedUnread) {
+        const parsedUnread = JSON.parse(savedUnread);
+        if (parsedUnread && typeof parsedUnread === "object") {
+          setUnreadDMs(parsedUnread);
+        }
+      }
     } catch {}
-  }, [username]);
+  }, [username, userProfile?.username]);
+
+  // Tự động lưu trạng thái tin nhắn DM chưa đọc vào localStorage để không bị mất khi F5
+  useEffect(() => {
+    if (!username) return;
+    const keySuffix = (userProfile?.username || username).toLowerCase();
+    try {
+      localStorage.setItem(`antigravity_unread_dms_${keySuffix}`, JSON.stringify(unreadDMs));
+    } catch {}
+  }, [unreadDMs, username, userProfile?.username]);
 
   // Tự tắt Toast sau 2.5s
   useEffect(() => {
@@ -449,18 +983,34 @@ export default function ChatApp() {
     return `dm_${[a, b].sort().join("_")}`;
   };
 
-  // Khởi tạo Socket.IO (chỉ tạo 1 lần duy nhất)
+  // Khởi tạo Socket.IO (chỉ tạo 1 lần duy nhất, đính kèm JWT token xác thực)
   useEffect(() => {
+    const initialToken =
+      typeof window !== "undefined" ? localStorage.getItem("chat_token") || "" : "";
+    if (initialToken) {
+      authTokenRef.current = initialToken;
+    }
+
     const socketInstance = io(BACKEND_URL, {
       transports: ["websocket", "polling"],
+      auth: (cb) => {
+        const token =
+          authTokenRef.current ||
+          (typeof window !== "undefined" ? localStorage.getItem("chat_token") || "" : "");
+        cb({ token });
+      },
     });
 
     socketInstance.on("connect", () => {
       setIsConnected(true);
-      if (usernameRef.current) {
+      const token =
+        authTokenRef.current ||
+        (typeof window !== "undefined" ? localStorage.getItem("chat_token") || "" : "");
+      if (usernameRef.current && token) {
         socketInstance.emit("registerUser", {
           username: userProfileRef.current?.username || usernameRef.current,
           displayName: userProfileRef.current?.displayName || usernameRef.current,
+          token,
         });
         socketInstance.emit("joinRoom", { roomId: currentRoomRef.current, username: usernameRef.current });
       }
@@ -474,7 +1024,7 @@ export default function ChatApp() {
       setOnlineUsers(users);
     });
 
-    socketInstance.on("roomHistory", (data: { roomId: string; messages: Message[] }) => {
+    socketInstance.on("roomHistory", async (data: { roomId: string; messages: Message[] }) => {
       // Chỉ nạp tin nhắn nếu lịch sử trả về đúng phòng đang mở hiện tại hoặc cùng là phòng DM tương ứng
       const isMatch =
         data.roomId === currentRoomRef.current ||
@@ -486,30 +1036,39 @@ export default function ChatApp() {
           setCurrentRoom(data.roomId);
           currentRoomRef.current = data.roomId;
         }
+
+        // Giải mã đầu cuối (E2EE) toàn bộ lịch sử tin nhắn cục bộ ngay trên trình duyệt
+        const decryptedMessages = await Promise.all(
+          (data.messages || []).map((m) => decryptMessageObject(m, data.roomId))
+        );
+
+        // Kiểm tra lại phòng hiện tại sau khi giải mã xong tránh race condition khi user đổi phòng nhanh
+        const stillMatch =
+          data.roomId === currentRoomRef.current ||
+          (data.roomId.startsWith("dm_") && currentRoomRef.current.startsWith("dm_"));
+        if (!stillMatch) return;
+
         setMessages((prev) => {
-          if (prev.length === 0) return data.messages;
-          // Merge lịch sử với tin nhắn hiện có theo ID để không bao giờ bị mất tin nhắn vừa nhận
-          const existingIds = new Set(data.messages.map((m) => m.id));
+          if (prev.length === 0) return decryptedMessages;
+          const existingIds = new Set(decryptedMessages.map((m) => m.id));
           const unsynced = prev.filter((m) => !existingIds.has(m.id));
-          const combined = [...data.messages, ...unsynced];
+          const combined = [...decryptedMessages, ...unsynced];
           combined.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
           return combined;
         });
       }
     });
 
-    socketInstance.on("newMessage", (msg: Message) => {
+    socketInstance.on("newMessage", async (rawMsg: Message) => {
+      // Giải mã tin nhắn đầu cuối cục bộ trước khi hiển thị & thông báo
+      const msg = await decryptMessageObject(rawMsg, rawMsg.roomId);
+
       // Khi có tin nhắn mới đến, tự động refresh lại danh sách trò chuyện
-      // để cập nhật đoạn tin nhắn xem trước (preview) ở cột bên trái
       if (usernameRef.current) {
         loadUserConversations(usernameRef.current);
       }
       setMessages((prev) => {
-        const isCurrent =
-          msg.roomId === currentRoomRef.current ||
-          (msg.roomId.startsWith("dm_") &&
-            currentRoomRef.current.startsWith("dm_") &&
-            activeTabRef.current === "dm");
+        const isCurrent = msg.roomId === currentRoomRef.current;
 
         if (isCurrent) {
           if (prev.some((m) => m.id === msg.id)) return prev;
@@ -522,11 +1081,7 @@ export default function ChatApp() {
       if (msg.fileUrl && !msg.isRevoked) {
         setRoomMedia((prev) => {
           if (prev.some((m) => m.id === msg.id)) return prev;
-          const isCurrent =
-            msg.roomId === currentRoomRef.current ||
-            (msg.roomId.startsWith("dm_") &&
-              currentRoomRef.current.startsWith("dm_") &&
-              activeTabRef.current === "dm");
+          const isCurrent = msg.roomId === currentRoomRef.current;
 
           if (isCurrent) {
             return [msg, ...prev];
@@ -557,18 +1112,49 @@ export default function ChatApp() {
 
     socketInstance.on(
       "directMessageNotification",
-      (data: { sender: string; content: string; roomId: string }) => {
+      async (data: { sender: string; senderUsername?: string; content: string; roomId: string }) => {
+        // Bỏ qua nếu là tin nhắn của chính mình gửi (từ tab/thiết bị khác)
+        const myU = (userProfileRef.current?.username || "").trim().toLowerCase();
+        const myD = (userProfileRef.current?.displayName || usernameRef.current || "").trim().toLowerCase();
+        const senderNorm = (data.sender || "").trim().toLowerCase();
+        const senderUserNorm = (data.senderUsername || "").trim().toLowerCase();
+        if ((myU && (senderUserNorm === myU || senderNorm === myU)) || (myD && senderNorm === myD)) {
+          return;
+        }
+
+        // Luôn cập nhật danh sách chat riêng ở cột trái để hiển thị ngay người nhắn & tin nhắn mới nhất
+        if (usernameRef.current) {
+          loadUserConversations(usernameRef.current);
+        }
+
+        const dmTargetNorm = (dmTargetUserRef.current || "").trim().toLowerCase();
         const isCurrentlyViewing =
           activeTabRef.current === "dm" &&
           (currentRoomRef.current === data.roomId ||
-            (currentRoomRef.current.startsWith("dm_") && data.roomId.startsWith("dm_")) ||
-            dmTargetUserRef.current === data.sender);
+            (Boolean(dmTargetNorm) &&
+              (dmTargetNorm === senderNorm || (Boolean(senderUserNorm) && dmTargetNorm === senderUserNorm))));
 
         if (!isCurrentlyViewing) {
+          const unreadKey = data.roomId || data.sender;
           setUnreadDMs((prev) => ({
             ...prev,
-            [data.sender]: (prev[data.sender] || 0) + 1,
+            [unreadKey]: (prev[unreadKey] || 0) + 1,
           }));
+
+          let previewBody = data.content || "";
+          if (isDmEncrypted(previewBody) && e2eeKeysRef.current) {
+            const peerPub = await resolvePeerPublicKeyForDmRoom(data.roomId, data.senderUsername || data.sender);
+            if (peerPub) {
+              previewBody = await decryptDmText(
+                previewBody,
+                e2eeKeysRef.current.privateKeyJwk,
+                e2eeKeysRef.current.publicKeyJwk,
+                peerPub
+              );
+            } else {
+              previewBody = "🔒 Tin nhắn được mã hóa đầu cuối";
+            }
+          }
 
           const isMuted = mutedRoomsRef.current.includes(data.roomId);
           if (!isMuted) {
@@ -580,7 +1166,7 @@ export default function ChatApp() {
               document.hidden
             ) {
               new Notification(`Tin nhắn riêng từ ${data.sender}`, {
-                body: data.content.length > 50 ? data.content.substring(0, 50) + "..." : data.content,
+                body: previewBody.length > 50 ? previewBody.substring(0, 50) + "..." : previewBody,
                 icon: "/favicon.ico",
               });
             }
@@ -588,6 +1174,16 @@ export default function ChatApp() {
         }
       }
     );
+
+    // Khi khóa nhóm E2EE được cập nhật / xoay vòng (ví dụ: sau khi kick thành viên hoặc thêm thành viên mới)
+    socketInstance.on("groupKeysUpdated", async (data: { roomId: string; keyVersion: number }) => {
+      if (!data?.roomId) return;
+      groupKeysRef.current.delete(data.roomId);
+      if (currentRoomRef.current === data.roomId) {
+        await ensureGroupKeysLoaded(data.roomId, true);
+        await refreshRoomE2eeStatus(data.roomId);
+      }
+    });
 
     socketInstance.on("userTyping", (data: { username: string; isTyping: boolean }) => {
       if (data.isTyping) {
@@ -734,23 +1330,41 @@ export default function ChatApp() {
     };
   }, []);
 
-  // Khôi phục phiên đăng nhập từ localStorage khi tải lại trang (F5)
+  // Khôi phục phiên đăng nhập (kèm JWT token & khóa E2EE) từ localStorage khi tải lại trang (F5)
   useEffect(() => {
     try {
       const savedUser = localStorage.getItem("chat_user");
-      if (savedUser) {
+      const savedToken = localStorage.getItem("chat_token");
+      const savedKeys = localStorage.getItem("chat_e2ee_keys");
+
+      if (savedUser && savedToken) {
         const user = JSON.parse(savedUser);
         if (user && (user.username || user.displayName)) {
+          authTokenRef.current = savedToken;
+          if (savedKeys) {
+            try {
+              const parsedKeys = JSON.parse(savedKeys);
+              if (parsedKeys?.publicKeyJwk && parsedKeys?.privateKeyJwk) {
+                e2eeKeysRef.current = parsedKeys;
+              }
+            } catch {}
+          }
+
           const loggedInName = user.displayName || user.username;
           setUsername(loggedInName);
           setUserProfile(user);
           setEditDisplayName(user.displayName || "");
           setEditAvatarEmoji(user.avatarUrl || "");
           usernameRef.current = loggedInName;
+          userProfileRef.current = user;
           setHasJoined(true);
           loadUserConversations(loggedInName);
           loadUserGroups(loggedInName);
         }
+      } else if (savedUser && !savedToken) {
+        // Phiên cũ từ trước khi nâng cấp JWT + E2EE -> yêu cầu đăng nhập lại 1 lần để nhận token & tạo khóa bảo mật
+        localStorage.removeItem("chat_user");
+        localStorage.removeItem("chat_e2ee_keys");
       }
     } catch (err) {
       console.error("Lỗi khi khôi phục phiên đăng nhập:", err);
@@ -761,10 +1375,14 @@ export default function ChatApp() {
 
   // Tự động đồng bộ Socket khi socket đã kết nối và username đã có (từ đăng nhập hoặc localStorage)
   useEffect(() => {
-    if (socket && isConnected && username) {
+    const token =
+      authTokenRef.current ||
+      (typeof window !== "undefined" ? localStorage.getItem("chat_token") || "" : "");
+    if (socket && isConnected && username && token) {
       socket.emit("registerUser", {
         username: userProfile?.username || username,
         displayName: userProfile?.displayName || username,
+        token,
       });
       socket.emit("joinRoom", { roomId: currentRoomRef.current, username });
     }
@@ -788,21 +1406,26 @@ export default function ChatApp() {
     };
   }, [activeMenuMessageId, activeReactionMessageId, showPinnedDropdown, showRoomMenu, showSidebarQuickMenu]);
 
-  // Tự động tải danh sách thành viên khi vào phòng nhóm (phục vụ tính năng tag tên @mentions)
+  // Tự động tải danh sách thành viên khi vào phòng nhóm (phục vụ @mentions & đồng bộ E2EE)
   useEffect(() => {
-    if (!currentRoom) return;
+    if (!currentRoom || !hasJoined) return;
+    refreshRoomE2eeStatus(currentRoom, dmTargetUser);
+
     const isGrp = groupList.some((g) => g.id === currentRoom);
     if (isGrp) {
-      fetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`)
+      authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`)
         .then((res) => (res.ok ? res.json() : []))
         .then((members) => {
           if (Array.isArray(members)) {
+            for (const m of members) {
+              cachePeerPublicKey(m.publicKey, [m.username, m.displayName, m.id]);
+            }
             setCurrentGroupMembers(members);
           }
         })
         .catch(() => {});
     }
-  }, [currentRoom, groupList]);
+  }, [currentRoom, groupList, dmTargetUser, hasJoined]);
 
   // Kiểm tra độ phức tạp của mật khẩu: ít nhất 6 ký tự, 1 chữ hoa, 1 chữ thường, 1 ký tự đặc biệt
   const validatePasswordComplexity = (password: string): string | null => {
@@ -858,6 +1481,30 @@ export default function ChatApp() {
 
     try {
       const endpoint = authMode === "register" ? "/auth/register" : "/auth/login";
+      let e2eeRegistrationFields: {
+        publicKey?: string;
+        encryptedPrivateKey?: string;
+        keySalt?: string;
+      } = {};
+
+      // Khi đăng ký mới: sinh sẵn cặp khóa ECDH P-256 trên trình duyệt & mã hóa Private Key bằng mật khẩu để sao lưu đa thiết bị
+      if (authMode === "register" && isE2eeSupported()) {
+        try {
+          const { publicKeyJwk, privateKeyJwk } = await generateUserKeyPair();
+          const { encryptedPrivateKey, keySalt } = await encryptPrivateKeyWithPassword(
+            privateKeyJwk,
+            authPassword
+          );
+          e2eeRegistrationFields = {
+            publicKey: publicKeyJwk,
+            encryptedPrivateKey,
+            keySalt,
+          };
+        } catch (cryptoErr) {
+          console.error("Không thể khởi tạo khóa E2EE khi đăng ký:", cryptoErr);
+        }
+      }
+
       const payload =
         authMode === "register"
           ? {
@@ -865,6 +1512,7 @@ export default function ChatApp() {
               displayName: authDisplayName.trim(),
               phone: authPhone.trim() || undefined,
               password: authPassword,
+              ...e2eeRegistrationFields,
             }
           : {
               account: authUsername.trim(),
@@ -884,7 +1532,7 @@ export default function ChatApp() {
       }
 
       if (authMode === "register") {
-        setAuthSuccess("Đăng ký thành công! Hãy đăng nhập để bắt đầu.");
+        setAuthSuccess("Đăng ký thành công (đã kích hoạt mã hóa đầu cuối E2EE)! Hãy đăng nhập để bắt đầu.");
         setAuthMode("login");
         setAuthPassword("");
         setAuthConfirmPassword("");
@@ -892,29 +1540,101 @@ export default function ChatApp() {
         return;
       }
 
-      // Đăng nhập thành công -> Vào phòng chat
-      const loggedInName = data.user.displayName || data.user.username;
+      // Lưu JWT Token xác thực cho cả REST API và Socket.IO
+      const token: string = data.token || "";
+      authTokenRef.current = token;
       try {
-        localStorage.setItem("chat_user", JSON.stringify(data.user));
+        if (token) localStorage.setItem("chat_token", token);
+      } catch {}
+
+      // Mở khóa hoặc tự động khởi tạo cặp khóa E2EE cho tài khoản vừa đăng nhập
+      let finalUser = data.user;
+      if (isE2eeSupported()) {
+        try {
+          if (finalUser.publicKey && finalUser.encryptedPrivateKey && finalUser.keySalt) {
+            // Giải mã bản sao lưu Private Key bằng mật khẩu người dùng vừa nhập
+            const privateKeyJwk = await decryptPrivateKeyWithPassword(
+              finalUser.encryptedPrivateKey,
+              finalUser.keySalt,
+              authPassword
+            );
+            e2eeKeysRef.current = {
+              publicKeyJwk: finalUser.publicKey,
+              privateKeyJwk,
+            };
+          } else {
+            // Tài khoản cũ tạo trước khi có E2EE -> tự sinh cặp khóa mới và sao lưu bản mã lên server
+            const { publicKeyJwk, privateKeyJwk } = await generateUserKeyPair();
+            const { encryptedPrivateKey, keySalt } = await encryptPrivateKeyWithPassword(
+              privateKeyJwk,
+              authPassword
+            );
+            const saveRes = await authFetch(`${BACKEND_URL}/auth/e2ee-keys`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                publicKey: publicKeyJwk,
+                encryptedPrivateKey,
+                keySalt,
+              }),
+            });
+            if (saveRes.ok) {
+              const savedData = await saveRes.json();
+              if (savedData?.user) finalUser = savedData.user;
+            }
+            e2eeKeysRef.current = { publicKeyJwk, privateKeyJwk };
+          }
+          localStorage.setItem("chat_e2ee_keys", JSON.stringify(e2eeKeysRef.current));
+        } catch (cryptoErr) {
+          console.error("Lỗi khi mở khóa E2EE:", cryptoErr);
+          // Nếu mật khẩu cũ từng đổi bên ngoài khiến bản backup không khớp -> tạo lại cặp khóa sạch
+          try {
+            const { publicKeyJwk, privateKeyJwk } = await generateUserKeyPair();
+            const { encryptedPrivateKey, keySalt } = await encryptPrivateKeyWithPassword(
+              privateKeyJwk,
+              authPassword
+            );
+            await authFetch(`${BACKEND_URL}/auth/e2ee-keys`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                publicKey: publicKeyJwk,
+                encryptedPrivateKey,
+                keySalt,
+              }),
+            });
+            e2eeKeysRef.current = { publicKeyJwk, privateKeyJwk };
+            localStorage.setItem("chat_e2ee_keys", JSON.stringify(e2eeKeysRef.current));
+          } catch {}
+        }
+      }
+
+      // Đăng nhập thành công -> Vào phòng chat
+      const loggedInName = finalUser.displayName || finalUser.username;
+      try {
+        localStorage.setItem("chat_user", JSON.stringify(finalUser));
       } catch (e) {
         console.error("Lỗi khi lưu phiên đăng nhập:", e);
       }
       setUsername(loggedInName);
-      setUserProfile(data.user);
-      setEditDisplayName(data.user.displayName || "");
-      setEditAvatarEmoji(data.user.avatarUrl || "");
+      setUserProfile(finalUser);
+      usernameRef.current = loggedInName;
+      userProfileRef.current = finalUser;
+      setEditDisplayName(finalUser.displayName || "");
+      setEditAvatarEmoji(finalUser.avatarUrl || "");
 
       if (socket) {
         socket.emit("registerUser", {
-          username: data.user?.username || loggedInName,
-          displayName: data.user?.displayName || loggedInName,
+          username: finalUser?.username || loggedInName,
+          displayName: finalUser?.displayName || loggedInName,
+          token,
         });
         socket.emit("joinRoom", { roomId: currentRoom, username: loggedInName });
       }
 
       // Đăng nhập thành công -> Vào phòng chat
       setHasJoined(true);
-      // Tải ngay danh sách các cuộc trò chuyện cũ và nhóm chat từ SQL Server
+      // Tải ngay danh sách các cuộc trò chuyện cũ và nhóm chat từ Database
       loadUserConversations(loggedInName);
       loadUserGroups(loggedInName);
     } catch (err: any) {
@@ -924,17 +1644,28 @@ export default function ChatApp() {
     }
   };
 
-  // Đăng xuất
+  // Đăng xuất (xóa sạch JWT token và toàn bộ khóa E2EE trong RAM & trình duyệt)
   const handleLogout = () => {
     try {
       localStorage.removeItem("chat_user");
+      localStorage.removeItem("chat_token");
+      localStorage.removeItem("chat_e2ee_keys");
     } catch (e) {
       console.error("Lỗi khi xóa phiên đăng nhập:", e);
     }
+    authTokenRef.current = "";
+    e2eeKeysRef.current = null;
+    peerPublicKeysRef.current.clear();
+    groupKeysRef.current.clear();
+    clearE2eeMemoryCache();
+    setRoomE2eeStatus("public");
+    setE2eeFingerprint("");
+
     if (socket) {
       socket.emit("logoutUser");
     }
     usernameRef.current = "";
+    userProfileRef.current = null;
     setHasJoined(false);
     setUsername("");
     setUserProfile(null);
@@ -1021,7 +1752,9 @@ export default function ChatApp() {
 
     setUnreadDMs((prev) => {
       const updated = { ...prev };
+      delete updated[dmRoom];
       delete updated[targetDisplayName];
+      if (otherUsername) delete updated[otherUsername];
       return updated;
     });
 
@@ -1038,10 +1771,15 @@ export default function ChatApp() {
 
     setIsSearchingFriends(true);
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `${BACKEND_URL}/auth/search?q=${encodeURIComponent(query.trim())}&current=${encodeURIComponent(username)}`
       );
       const data = await res.json();
+      if (Array.isArray(data)) {
+        for (const u of data) {
+          cachePeerPublicKey(u.publicKey, [u.username, u.displayName, u.id]);
+        }
+      }
       setFriendSearchResults(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error("Search error:", err);
@@ -1132,13 +1870,49 @@ export default function ChatApp() {
     setIsCreatingGroup(true);
     try {
       const creatorName = userProfile?.username || username;
-      const res = await fetch(`${BACKEND_URL}/chat/groups`, {
+
+      // Tạo khóa đối xứng AES-256 cho nhóm chat mới và bọc riêng cho từng thành viên (E2EE Group Key)
+      let memberKeys: Record<string, Record<string, WrappedGroupKeyEntry>> | undefined = undefined;
+      if (isE2eeSupported() && e2eeKeysRef.current) {
+        try {
+          const allTargets = Array.from(new Set([creatorName, ...selectedGroupMembers]));
+          const pubRes = await authFetch(`${BACKEND_URL}/auth/public-keys`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ users: allTargets }),
+          });
+          if (pubRes.ok) {
+            const pubList: any[] = await pubRes.json();
+            const groupRawKey = generateGroupKeyRawB64();
+            const wrappedMap: Record<string, Record<string, WrappedGroupKeyEntry>> = {};
+            for (const u of pubList) {
+              if (u.publicKey && u.username) {
+                const wrapped = await wrapGroupKeyForMember(
+                  groupRawKey,
+                  e2eeKeysRef.current.privateKeyJwk,
+                  e2eeKeysRef.current.publicKeyJwk,
+                  u.publicKey
+                );
+                wrappedMap[u.username] = { "1": wrapped };
+              }
+            }
+            if (Object.keys(wrappedMap).length > 0) {
+              memberKeys = wrappedMap;
+            }
+          }
+        } catch (e) {
+          console.error("Không thể khởi tạo khóa E2EE khi tạo nhóm:", e);
+        }
+      }
+
+      const res = await authFetch(`${BACKEND_URL}/chat/groups`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: newGroupName.trim(),
           creatorUsername: creatorName,
           memberUsernames: selectedGroupMembers,
+          memberKeys,
         }),
       });
 
@@ -1164,7 +1938,7 @@ export default function ChatApp() {
     setSelectedNewMembers([]);
     setShowAddMemberModal(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`);
+      const res = await authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`);
       if (res.ok) {
         const members = await res.json();
         if (Array.isArray(members)) {
@@ -1193,12 +1967,51 @@ export default function ChatApp() {
 
     setIsAddingMembers(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/groups/${currentRoom}/members`, {
+      // Bọc toàn bộ khóa E2EE của nhóm cho thành viên mới trước khi thêm vào nhóm
+      let memberKeys: Record<string, Record<string, WrappedGroupKeyEntry>> | undefined = undefined;
+      if (isE2eeSupported() && e2eeKeysRef.current && currentRoom.startsWith("group_")) {
+        try {
+          const groupState = await ensureGroupKeysLoaded(currentRoom);
+          if (groupState && Object.keys(groupState.keysByVersion).length > 0) {
+            const pubRes = await authFetch(`${BACKEND_URL}/auth/public-keys`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ users: selectedNewMembers }),
+            });
+            if (pubRes.ok) {
+              const pubList: any[] = await pubRes.json();
+              const wrappedMap: Record<string, Record<string, WrappedGroupKeyEntry>> = {};
+              for (const u of pubList) {
+                if (u.publicKey && u.username) {
+                  const perVer: Record<string, WrappedGroupKeyEntry> = {};
+                  for (const [ver, rawK] of Object.entries(groupState.keysByVersion)) {
+                    perVer[ver] = await wrapGroupKeyForMember(
+                      rawK,
+                      e2eeKeysRef.current.privateKeyJwk,
+                      e2eeKeysRef.current.publicKeyJwk,
+                      u.publicKey
+                    );
+                  }
+                  wrappedMap[u.username] = perVer;
+                }
+              }
+              if (Object.keys(wrappedMap).length > 0) {
+                memberKeys = wrappedMap;
+              }
+            }
+          }
+        } catch (e) {
+          console.error("Lỗi khi chia sẻ khóa nhóm E2EE cho thành viên mới:", e);
+        }
+      }
+
+      const res = await authFetch(`${BACKEND_URL}/chat/groups/${currentRoom}/members`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           memberUsernames: selectedNewMembers,
           addedBy: userProfile?.displayName || username,
+          memberKeys,
         }),
       });
 
@@ -1221,7 +2034,7 @@ export default function ChatApp() {
     setIsLoadingGroupMembers(true);
     setShowGroupMembersModal(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`);
+      const res = await authFetch(`${BACKEND_URL}/chat/groups/${encodeURIComponent(currentRoom)}/members`);
       if (res.ok) {
         const members = await res.json();
         if (Array.isArray(members)) {
@@ -1316,7 +2129,7 @@ export default function ChatApp() {
     if (!currentGroupObj || !editGroupName.trim()) return;
     setIsUpdatingGroup(true);
     try {
-      const res = await fetch(`${BACKEND_URL}/chat/groups/${currentGroupObj.id}`, {
+      const res = await authFetch(`${BACKEND_URL}/chat/groups/${currentGroupObj.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1380,7 +2193,7 @@ export default function ChatApp() {
 
     try {
       if (actionModal.type === "deleteGroup") {
-        const res = await fetch(`${BACKEND_URL}/chat/groups/${actionModal.targetId}`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/groups/${actionModal.targetId}`, {
           method: "DELETE",
         });
         if (!res.ok) throw new Error("Xóa nhóm thất bại!");
@@ -1390,7 +2203,7 @@ export default function ChatApp() {
         }
       } else if (actionModal.type === "leaveGroup") {
         const current = userProfile?.username || username;
-        const res = await fetch(`${BACKEND_URL}/chat/groups/${actionModal.targetId}/leave`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/groups/${actionModal.targetId}/leave`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ username: current }),
@@ -1401,7 +2214,7 @@ export default function ChatApp() {
           handleSwitchChannel("general");
         }
       } else if (actionModal.type === "deleteConversation") {
-        const res = await fetch(`${BACKEND_URL}/chat/conversations/${actionModal.targetId}`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/conversations/${actionModal.targetId}`, {
           method: "DELETE",
         });
         if (!res.ok) throw new Error("Xóa cuộc trò chuyện thất bại!");
@@ -1418,7 +2231,7 @@ export default function ChatApp() {
       } else if (actionModal.type === "transferLeader") {
         if (!currentRoom) return;
         const current = userProfile?.username || username;
-        const res = await fetch(`${BACKEND_URL}/chat/groups/${currentRoom}/transfer-leader`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/groups/${currentRoom}/transfer-leader`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1434,7 +2247,7 @@ export default function ChatApp() {
       } else if (actionModal.type === "kickMember") {
         if (!currentRoom) return;
         const current = userProfile?.username || username;
-        const res = await fetch(`${BACKEND_URL}/chat/groups/${currentRoom}/kick`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/groups/${currentRoom}/kick`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1446,6 +2259,8 @@ export default function ChatApp() {
         if (!res.ok) throw new Error(data.message || data.error || "Xóa thành viên khỏi nhóm thất bại!");
         if (data.result?.members) {
           setCurrentGroupMembers(data.result.members);
+          // Xoay vòng khóa nhóm E2EE ngay lập tức để thành viên vừa bị đuổi không thể đọc tin nhắn mới
+          await rotateGroupKeyForMembers(currentRoom, data.result.members);
         }
       }
       setActionModal(null);
@@ -1510,7 +2325,7 @@ export default function ChatApp() {
     setIsUpdatingProfile(true);
 
     try {
-      const res = await fetch(`${BACKEND_URL}/auth/profile`, {
+      const res = await authFetch(`${BACKEND_URL}/auth/profile`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1522,6 +2337,13 @@ export default function ChatApp() {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Cập nhật thất bại!");
+
+      if (data.token) {
+        authTokenRef.current = data.token;
+        try {
+          localStorage.setItem("chat_token", data.token);
+        } catch {}
+      }
 
       setUserProfile(data.user);
       setUsername(data.user.displayName || data.user.username);
@@ -1580,7 +2402,7 @@ export default function ChatApp() {
     });
 
     try {
-      const res = await fetch(`${BACKEND_URL}/auth/user-info?user=${encodeURIComponent(cleanTarget)}`);
+      const res = await authFetch(`${BACKEND_URL}/auth/user-info?user=${encodeURIComponent(cleanTarget)}`);
       if (res.ok) {
         const data = await res.json();
         if (data) {
@@ -1639,13 +2461,25 @@ export default function ChatApp() {
     setIsUpdatingProfile(true);
 
     try {
-      const res = await fetch(`${BACKEND_URL}/auth/change-password`, {
+      // Mã hóa lại bản sao lưu Private Key bằng mật khẩu mới để không mất quyền đọc tin nhắn cũ sau khi đổi mật khẩu
+      let reEncryptedBackup: { encryptedPrivateKey?: string; keySalt?: string } = {};
+      if (isE2eeSupported() && e2eeKeysRef.current?.privateKeyJwk) {
+        try {
+          reEncryptedBackup = await encryptPrivateKeyWithPassword(
+            e2eeKeysRef.current.privateKeyJwk,
+            newPwd
+          );
+        } catch {}
+      }
+
+      const res = await authFetch(`${BACKEND_URL}/auth/change-password`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           username: userProfile.username,
           currentPassword: currentPwd,
           newPassword: newPwd,
+          ...reEncryptedBackup,
         }),
       });
 
@@ -1729,7 +2563,7 @@ export default function ChatApp() {
       const formData = new FormData();
       formData.append("file", file);
 
-      const res = await fetch(`${BACKEND_URL}/chat/upload`, {
+      const res = await authFetch(`${BACKEND_URL}/chat/upload`, {
         method: "POST",
         body: formData,
       });
@@ -1737,28 +2571,37 @@ export default function ChatApp() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Tải tệp lên thất bại!");
 
-      // Gửi tin nhắn qua socket
+      // Gửi tin nhắn qua socket (tự động mã hóa E2EE cho nội dung text và trích dẫn reply nếu ở DM/Group)
       if (socket) {
+        const rawText = inputMessage.trim();
+        const encryptedContent = rawText
+          ? await encryptOutgoingText(rawText, currentRoom)
+          : "";
+        const rawReplyText = replyingMessage
+          ? replyingMessage.isRevoked
+            ? "Tin nhắn đã được thu hồi"
+            : replyingMessage.fileUrl
+            ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
+              ? "[Hình ảnh]"
+              : `[Tệp tin] ${replyingMessage.fileName || ""}`
+            : replyingMessage.content
+          : undefined;
+        const encryptedReplyContent = rawReplyText
+          ? await encryptOutgoingText(rawReplyText, currentRoom)
+          : undefined;
+
         socket.emit("sendMessage", {
           roomId: currentRoom,
           sender: username,
           recipient: activeTab === "dm" ? dmTargetUser : undefined,
-          content: inputMessage.trim(),
+          content: encryptedContent,
           fileUrl: data.fileUrl,
           fileName: data.fileName,
           fileType: data.fileType,
           fileSize: data.fileSize,
           replyToId: replyingMessage ? replyingMessage.id : undefined,
           replyToSender: replyingMessage ? replyingMessage.sender : undefined,
-          replyToContent: replyingMessage
-            ? replyingMessage.isRevoked
-              ? "Tin nhắn đã được thu hồi"
-              : replyingMessage.fileUrl
-              ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
-                ? "[Hình ảnh]"
-                : `[Tệp tin] ${replyingMessage.fileName || ""}`
-              : replyingMessage.content
-            : undefined,
+          replyToContent: encryptedReplyContent,
         });
 
         setInputMessage("");
@@ -1886,7 +2729,7 @@ export default function ChatApp() {
         const formData = new FormData();
         formData.append("file", pastedImageFile);
 
-        const res = await fetch(`${BACKEND_URL}/chat/upload`, {
+        const res = await authFetch(`${BACKEND_URL}/chat/upload`, {
           method: "POST",
           body: formData,
         });
@@ -1894,26 +2737,35 @@ export default function ChatApp() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.message || "Tải ảnh lên thất bại!");
 
+        const rawText = inputMessage.trim();
+        const encryptedContent = rawText
+          ? await encryptOutgoingText(rawText, currentRoom)
+          : "";
+        const rawReplyText = replyingMessage
+          ? replyingMessage.isRevoked
+            ? "Tin nhắn đã được thu hồi"
+            : replyingMessage.fileUrl
+            ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
+              ? "[Hình ảnh]"
+              : `[Tệp tin] ${replyingMessage.fileName || ""}`
+            : replyingMessage.content
+          : undefined;
+        const encryptedReplyContent = rawReplyText
+          ? await encryptOutgoingText(rawReplyText, currentRoom)
+          : undefined;
+
         socket.emit("sendMessage", {
           roomId: currentRoom,
           sender: username,
           recipient: activeTab === "dm" ? dmTargetUser : undefined,
-          content: inputMessage.trim(),
+          content: encryptedContent,
           fileUrl: data.fileUrl,
           fileName: data.fileName,
           fileType: data.fileType,
           fileSize: data.fileSize,
           replyToId: replyingMessage ? replyingMessage.id : undefined,
           replyToSender: replyingMessage ? replyingMessage.sender : undefined,
-          replyToContent: replyingMessage
-            ? replyingMessage.isRevoked
-              ? "Tin nhắn đã được thu hồi"
-              : replyingMessage.fileUrl
-              ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
-                ? "[Hình ảnh]"
-                : `[Tệp tin] ${replyingMessage.fileName || ""}`
-              : replyingMessage.content
-            : undefined,
+          replyToContent: encryptedReplyContent,
         });
 
         socket.emit("typing", {
@@ -1934,22 +2786,29 @@ export default function ChatApp() {
       return;
     }
 
+    const rawText = inputMessage.trim();
+    const encryptedContent = await encryptOutgoingText(rawText, currentRoom);
+    const rawReplyText = replyingMessage
+      ? replyingMessage.isRevoked
+        ? "Tin nhắn đã được thu hồi"
+        : replyingMessage.fileUrl
+        ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
+          ? "[Hình ảnh]"
+          : `[Tệp tin] ${replyingMessage.fileName || ""}`
+        : replyingMessage.content
+      : undefined;
+    const encryptedReplyContent = rawReplyText
+      ? await encryptOutgoingText(rawReplyText, currentRoom)
+      : undefined;
+
     socket.emit("sendMessage", {
       roomId: currentRoom,
       sender: username,
       recipient: activeTab === "dm" ? dmTargetUser : undefined,
-      content: inputMessage.trim(),
+      content: encryptedContent,
       replyToId: replyingMessage ? replyingMessage.id : undefined,
       replyToSender: replyingMessage ? replyingMessage.sender : undefined,
-      replyToContent: replyingMessage
-        ? replyingMessage.isRevoked
-          ? "Tin nhắn đã được thu hồi"
-          : replyingMessage.fileUrl
-          ? isImageFile(replyingMessage.fileType, replyingMessage.fileName)
-            ? "[Hình ảnh]"
-            : `[Tệp tin] ${replyingMessage.fileName || ""}`
-          : replyingMessage.content
-        : undefined,
+      replyToContent: encryptedReplyContent,
     });
 
     socket.emit("typing", {
@@ -3111,7 +3970,11 @@ export default function ChatApp() {
                         nu === normalizeKey(item.name)
                       );
                     });
-                  const unreadCount = unreadDMs[item.name] || 0;
+                  const unreadCount =
+                    (item.roomId ? unreadDMs[item.roomId] : 0) ||
+                    unreadDMs[item.name] ||
+                    (item.username ? unreadDMs[item.username] : 0) ||
+                    0;
 
                   return (
                     <div
@@ -3990,7 +4853,12 @@ export default function ChatApp() {
                             <span>🔔</span> Đã nhắc đến bạn
                           </span>
                         )}
-                        <span className="text-[10px] text-slate-500">
+                        <span className="text-[10px] text-slate-500 flex items-center gap-1">
+                          {msg.isEncrypted && (
+                            <span title="Tin nhắn được bảo vệ bằng mã hóa đầu cuối (E2EE)">
+                              <Lock className="w-2.5 h-2.5 text-emerald-400 inline" />
+                            </span>
+                          )}
                           {new Date(msg.createdAt).toLocaleTimeString([], {
                             hour: "2-digit",
                             minute: "2-digit",
